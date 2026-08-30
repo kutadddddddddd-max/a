@@ -577,7 +577,10 @@ def download_depot(
         if os_filter and os_filter != "all":
             lo = filename.lower()
             if os_filter == "linux":
-                if lo.endswith((".dll", ".exe")):
+                # NOTE: do NOT filter *.dll on Linux — Mono-based Unity games
+                # ship their managed assemblies (Managed/*.dll, mscorlib.dll)
+                # in the Linux depot. Only Windows-only artifacts are skipped.
+                if lo.endswith((".exe", ".bat", ".msi")):
                     os_filtered_count += 1; continue
                 if "/win" in lo and "/window" not in lo:
                     os_filtered_count += 1; continue
