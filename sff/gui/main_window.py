@@ -196,7 +196,8 @@ class SFFMainWindow(QMainWindow):
         self._stream_emitter.text_written.connect(self._buffer_qt_log)
         self._worker = None
         self._worker_thread = None
-        self.setWindowTitle("SteaMidra")
+        from sff.core.strings import VERSION
+        self.setWindowTitle(f"SteaMidra Fork ({VERSION})")
         self.setMinimumSize(960, 700)
         geom = get_setting(_S.WINDOW_GEOMETRY)
         if geom:
@@ -280,7 +281,16 @@ class SFFMainWindow(QMainWindow):
         try:
             from PyQt6.QtWebEngineCore import QWebEngineProfile
             profile = self._web_view.page().profile()
-            profile.setHttpCacheMaximumSize(256 * 1024 * 1024)
+            # Chromium disk-caches our file:// js/css and happily serves the
+            # stale copy after a code update, so the webui can never pick up
+            # changes. It's all local; caching buys nothing. NoHttpCache must
+            # be set before the first navigation; clearHttpCache removes the
+            # stale entries a previous persistent-profile session left behind.
+            try:
+                profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoHttpCache)
+            except Exception:
+                pass
+            profile.clearHttpCache()
         except Exception:
             pass
         self._web_view.page().settings().setAttribute(
@@ -970,6 +980,30 @@ class SFFMainWindow(QMainWindow):
         if banner is None:
             return
         banner.setVisible(False)
+
+    def lumacore_banner_shown(self) -> bool:
+        banner = getattr(self, "_lumacore_banner", None)
+        return bool(banner is not None and banner.isVisible())
+
+    def ask_restart_steam_for_patterns(self) -> None:
+        """Modal prompt after a startup pattern prewarm filled the cache while
+        the warning banner was up. restart_steam kills Steam, so a game
+        downloading through Steam right now would be interrupted; the dialog
+        text says to pause it rather than silently deferring the offer."""
+        from PyQt6.QtWidgets import QMessageBox
+
+        bridge = getattr(self, "_web_bridge", None)
+        reply = QMessageBox.question(
+            self,
+            "Restart Steam?",
+            "SteaMidra downloaded the LumaCore patterns for the current Steam\n"
+            "build. Restart Steam now to apply them?\n\n"
+            "Any game downloading through Steam should be paused first.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes and bridge is not None:
+            bridge.restart_steam()
 
     # ── Worker management ────────────────────────────────────────
 
@@ -1915,7 +1949,7 @@ class SFFMainWindow(QMainWindow):
             self,
             "About SteaMidra",
             f"SteaMidra\nVersion {VERSION}\n\n"
-            "https://github.com/Midrags/SFF/releases",
+            "https://github.com/drappula/SFF/releases",
         )
 
     # ── LumaCore Setup helpers ────────────────────────────────────

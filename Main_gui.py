@@ -32,7 +32,7 @@ except ImportError as _qt_err:
         "SteaMidra failed to start because PyQt6 is missing from the install.\n\n"
         "This usually means the EXE you downloaded is incomplete (a CI build "
         "shipped without the GUI runtime). Re-download the latest release from:\n\n"
-        "https://github.com/Midrags/SFF/releases/latest\n\n"
+        "https://github.com/drappula/SFF/releases/latest\n\n"
         "If the problem persists after a fresh install, ping the maintainer.\n\n"
         f"Original error: {_qt_err}"
     )
@@ -435,12 +435,10 @@ def main():
         app._taskbar_filter = _taskbar_filter
     tray.show_requested.connect(window.showNormal)
     tray.show_requested.connect(window.activateWindow)
-    tray.exit_requested.connect(app.quit)
-    tray.exit_requested.connect(window.force_quit)
 
-    # A13: explicit "Quit SteaMidra" entry on the tray context menu,
-    # alongside the existing Exit. Always full-quits regardless of
-    # CLOSE_TO_TRAY. Exit stays as-is (no rename, no rewire).
+    # A13: "Quit SteaMidra" entry on the tray context menu. Always
+    # full-quits regardless of CLOSE_TO_TRAY. (The old duplicate "Exit"
+    # entry and its exit_requested wiring were removed.)
     from PyQt6.QtGui import QAction as _QAction
 
     def _on_tray_quit_steamidra():
@@ -473,6 +471,14 @@ def main():
 
     _guard.start_server(_on_show_from_second_instance, on_file=_on_file_from_second_instance)
     app.aboutToQuit.connect(_guard.cleanup)
+
+    def _release_pause_gates():
+        try:
+            from sff.game import download_queue as _dq
+            _dq.release_all_gates()
+        except Exception:
+            pass
+    app.aboutToQuit.connect(_release_pause_gates)
 
     from sff.uri_handler import UriHandler
     if not UriHandler.is_registered():
@@ -579,7 +585,16 @@ def main():
         def _prewarm_luma():
             try:
                 from sff.lumacore.lumacore_setup import prewarm_pattern_cache_if_missing
-                prewarm_pattern_cache_if_missing(steam_path)
+                # Patterns complete: the banner's warning is stale, and the
+                # poller only re-emits when status.json changes (Steam rerun).
+                # When the prewarm actually filled a gap the banner was
+                # warning about, offer to restart Steam so it loads them.
+                complete, wrote = prewarm_pattern_cache_if_missing(steam_path)
+                banner_was_up = window.lumacore_banner_shown()
+                if complete:
+                    window._hide_lumacore_banner()
+                if complete and wrote > 0 and banner_was_up:
+                    window.ask_restart_steam_for_patterns()
             except Exception:
                 pass
         QTimer.singleShot(8000, _prewarm_luma)

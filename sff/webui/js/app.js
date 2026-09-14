@@ -64,6 +64,7 @@ window.App = (function() {
         new Components.CustomSelect('setting-language', 'setting-language-ui');
         new Components.CustomSelect('dl-target-os', 'dl-target-os-ui');
         new Components.CustomSelect('ddmod-home-target-os', 'ddmod-home-target-os-ui');
+        _initDepotAdvanced();
         new Components.CustomSelect('library-drive-select', 'library-drive-select-ui');
         new Components.CustomSelect('setting-depotbox-rate-limit', 'setting-depotbox-rate-limit-ui');
         new Components.CustomSelect('downgrade-game-select', 'downgrade-game-select-ui');
@@ -75,6 +76,9 @@ window.App = (function() {
         _initGlobalListeners();
         _initDepotEdit();
         if (window.DlcCheck) DlcCheck.init();
+        // Attach download_progress listener at startup, not on first tab
+        // visit, so a download started from the Store shows up immediately.
+        if (window.Downloads) Downloads.init();
         window.addEventListener('live-log-limit-changed', function(ev) {
             _setLiveLogMaxLines(ev.detail);
         });
@@ -93,8 +97,22 @@ window.App = (function() {
                     document.querySelectorAll('.platform-win').forEach(function(el) {
                         el.style.display = 'none';
                     });
+                    // Steam (Native) is a no-op on Linux
+                    var steamNativeOlder = document.getElementById('older-method-steam');
+                    if (steamNativeOlder) {
+                        steamNativeOlder.disabled = true;
+                        steamNativeOlder.classList.add('is-disabled');
+                    }
                 }
                 if (_currentPage === 'home') _refreshHomeLumacoreNotice();
+
+                // SteamOS-only: Patch Gaming Mode button on the Linux Tools page
+                if (_platform !== 'win32') {
+                    Bridge.callSync('is_steamos', function(val) {
+                        var btn = document.getElementById('gaming-mode-patch-btn');
+                        if (btn && val) btn.style.display = '';
+                    });
+                }
 
                 // Linux first-launch guide popup (SteamOS/Steam Deck users)
                 if (_platform !== 'win32') {
@@ -153,6 +171,9 @@ window.App = (function() {
                 if (apiKey) {
                     Store.onApiKeyAvailable(apiKey);
                 }
+                // Warm the Store's default first page now, while the user is
+                // still on Home, so the first visit renders from cache.
+                Store.warmup();
             });
 
             // Populate game dropdown on Home page
@@ -189,6 +210,40 @@ window.App = (function() {
                         _updateHomeProviderStatus(result);
                         return;
                     }
+                    // Tasks with dedicated page handlers (library.js) toast
+                    // themselves; the generic toast here would duplicate it.
+                    if (result.task === 'lure_fix' || result.task === 'update_check') {
+                        return;
+                    }
+                    // A paused download reports as a stopped task; the
+                    // Downloads tab shows the paused queue row instead.
+                    if (result.paused) {
+                        return;
+                    }
+                    if (result.cancelled) {
+                        Components.showToast('info', 'Download cancelled.');
+                        return;
+                    }
+                    // The selected source has no lua for this game: offer a
+                    // source switch instead of a dead error toast.
+                    if (result.source_empty) {
+                        var _appId = String(result.app_id || '');
+                        var _btn = document.querySelector('.btn-download[data-appid="' + _appId + '"]');
+                        var _name = (_btn && _btn.dataset.name) || ('App ' + _appId);
+                        Components.showConfirm(
+                            'Source unavailable',
+                            'The selected source doesn\'t have ' + _name + '. Pick a different source and try again.',
+                            function() { Components.showDownloadModal(_appId, _name, _platform); },
+                            null,
+                            'Pick Source', 'Cancel'
+                        );
+                        return;
+                    }
+                    if (result.task === 'linux_setup' && result.needs_guide) {
+                        window.alert(result.message || 'Fix Konsole\'s prompt first, then rerun Linux Setup.');
+                        navigateTo('linuxguide');
+                        return;
+                    }
                     if (result.message) {
                         Components.showToast(
                             result.success ? 'success' : 'error',
@@ -196,33 +251,13 @@ window.App = (function() {
                         );
                     }
                     if (result.task === 'download_fastest' && result.success) {
-                        var addedKey = 'Added to library. Open Steam to download.';
+                        var addedKey = 'Download completed. The game is in your library.';
                         var addedMsg = (window.I18n && I18n.t) ? I18n.t(addedKey) : addedKey;
                         Components.showToast('success', addedMsg);
                         _populateGameDropdown();
-                        if (result.is_windows && result.app_id) {
-                            Bridge.callWithCallback('get_setting', 'auto_enable_updates_new_games', function(val) {
-                                if (val === 'True') return;
-                                var fastAutoUpdateMsg = 'Game downloaded successfully.\n\nWould you like to enable auto-updates for this game?\n(Keeps the Steam Update button visible for this game.)';
-                                Components.showConfirm('Auto Update', fastAutoUpdateMsg,
-                                    function() { Bridge.call('let_updates_add_game', String(result.app_id)); },
-                                    function() { }
-                                );
-                            });
-                        }
                     }
                     if (result.task === 'download_ddmod' && result.success) {
                         _populateGameDropdown();
-                        if (result.is_windows && result.app_id) {
-                            Bridge.callWithCallback('get_setting', 'auto_enable_updates_new_games', function(val) {
-                                if (val === 'True') return;
-                                var autoUpdateMsg = 'Game downloaded successfully.\n\nWould you like to enable auto-updates for this game?\n(Keeps the Steam Update button visible for this game.)';
-                                Components.showConfirm('Auto Update', autoUpdateMsg,
-                                    function() { Bridge.call('let_updates_add_game', String(result.app_id)); },
-                                    function() { }
-                                );
-                            });
-                        }
                     }
                     if (result.task === 'download_older_auto') {
                         var dgStatus = document.getElementById('downgrade-status');
@@ -741,6 +776,40 @@ window.App = (function() {
         }
         window._updateDownloadSourceHint = _updateDownloadSourceHint;
 
+        // Auto-pick the download source by saved API key: a provider the
+        // user has a working key for beats the Free Providers default.
+        // Priority Hubcap > Ryuu > DepotBox; providers whose key got a
+        // definite rejection at startup or download time are skipped
+        // (*_key_dead flags, cleared again by any key that validates), so
+        // a dead key never re-selects itself. If nothing is eligible, leave
+        // the HTML default (Free Providers) and its hint. Fires the change
+        // handler so the Ryuu/local option rows show/hide correctly.
+        // _getProviderKeys pulls the three keys in one call (get_all_settings
+        // masks hidden keys, so presence is read as "non-empty string", which
+        // a real key satisfies; non-hidden bool flags come back as "True").
+        function _applySourceAutoPick(groupName, cb) {
+            Bridge.callSync('get_all_settings', function(json) {
+                var s;
+                try { s = JSON.parse(json || '{}'); } catch(e) { s = {}; }
+                var dead = function(k) { return String(s[k]).toLowerCase() === 'true'; };
+                var has = function(k) { return !!(s[k] && String(s[k]).trim()); };
+                var pick = '';
+                if (has('morrenus_key') && !dead('hubcap_key_dead')) pick = 'hubcap';
+                else if ((has('ryuu_key') || has('ryuu_api_key')) && !dead('ryuu_key_dead')) pick = 'ryuu';
+                else if (has('depotbox_key') && !dead('depotbox_key_dead')) pick = 'depotbox';
+                if (pick) {
+                    var radio = document.querySelector(
+                        'input[name="' + groupName + '"][value="' + pick + '"]');
+                    if (radio && !radio.checked) {
+                        radio.checked = true;
+                        radio.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                }
+                if (cb) cb();
+            });
+        }
+        window._applySourceAutoPick = _applySourceAutoPick;
+
         // Ryuu branch refresh button
         var ryuuRefreshBtn = document.getElementById('ryuu-refresh-branches');
         if (ryuuRefreshBtn) {
@@ -815,6 +884,7 @@ window.App = (function() {
                     if (path) {
                         var inp = document.getElementById('dl-ddmod-dest-path');
                         if (inp) inp.value = path;
+                        _checkDdmodDestOutsideLibraries(path, 'dl-ddmod-dest-warning');
                     }
                 });
             });
@@ -824,6 +894,8 @@ window.App = (function() {
             dlDdmodDestClear.addEventListener('click', function() {
                 var inp = document.getElementById('dl-ddmod-dest-path');
                 if (inp) inp.value = '';
+                var warn = document.getElementById('dl-ddmod-dest-warning');
+                if (warn) warn.classList.add('hidden');
             });
         }
 
@@ -833,7 +905,7 @@ window.App = (function() {
             dlFastest.addEventListener('click', function() {
                 var appId = this.dataset.appid;
                 var sourceEl = document.querySelector('input[name="dl-source"]:checked');
-                var source = sourceEl ? sourceEl.value : 'oureveryday';
+                var source = sourceEl ? sourceEl.value : 'freelua';
                 var updateEl = document.getElementById('ryuu-request-update');
                 var requestUpdate = (source === 'ryuu' && updateEl && updateEl.checked) ? '1' : '0';
                 var branch = '';
@@ -841,8 +913,7 @@ window.App = (function() {
                 if (source === 'ryuu') {
                     var branchSel = document.getElementById('ryuu-branch-select');
                     if (branchSel) branch = branchSel.value || 'public';
-                    var ftSel = document.getElementById('ryuu-file-type');
-                    if (ftSel) fileType = ftSel.value || 'zip';
+                    fileType = 'zip';
                 }
                 Components.hideModal('download-modal');
                 if (source === 'local') {
@@ -867,7 +938,7 @@ window.App = (function() {
                 window._olderVersionCrackBuildId = null;
                 Components.hideModal('download-modal');
                 var sourceEl = document.querySelector('input[name="dl-source"]:checked');
-                window._olderVersionSource = sourceEl ? sourceEl.value : 'oureveryday';
+                window._olderVersionSource = sourceEl ? sourceEl.value : 'freelua';
                 Bridge.callSync('get_platform', function(platform) {
                     if (platform === 'win32') {
                         var modeModal = document.getElementById('older-mode-modal');
@@ -1038,7 +1109,7 @@ window.App = (function() {
                     return;
                 }
                 var sourceEl = document.querySelector('input[name="dl-source"]:checked');
-                var source = sourceEl ? sourceEl.value : 'oureveryday';
+                var source = sourceEl ? sourceEl.value : 'freelua';
                 var luaPath = '';
                 var manifestFolder = '';
                 if (source === 'local') {
@@ -1242,7 +1313,7 @@ window.App = (function() {
                     return;
                 }
                 var sourceEl = document.querySelector('input[name="steam-home-source"]:checked');
-                var source = sourceEl ? sourceEl.value : 'oureveryday';
+                var source = sourceEl ? sourceEl.value : 'freelua';
                 var updateEl = document.getElementById('steam-home-request-update');
                 var requestUpdate = (source === 'ryuu' && updateEl && updateEl.checked) ? '1' : '0';
                 Components.hideModal('steam-home-modal');
@@ -1332,6 +1403,7 @@ window.App = (function() {
                     if (path) {
                         var inp = document.getElementById('ddmod-home-dest-path');
                         if (inp) inp.value = path;
+                        _checkDdmodDestOutsideLibraries(path, 'ddmod-home-dest-warning');
                     }
                 });
             });
@@ -1341,6 +1413,8 @@ window.App = (function() {
             ddmodHomeDestClear.addEventListener('click', function() {
                 var inp = document.getElementById('ddmod-home-dest-path');
                 if (inp) inp.value = '';
+                var warn = document.getElementById('ddmod-home-dest-warning');
+                if (warn) warn.classList.add('hidden');
             });
         }
 
@@ -1354,7 +1428,7 @@ window.App = (function() {
                     return;
                 }
                 var sourceEl = document.querySelector('input[name="ddmod-home-source"]:checked');
-                var source = sourceEl ? sourceEl.value : 'oureveryday';
+                var source = sourceEl ? sourceEl.value : 'freelua';
                 var luaPath = '';
                 var manifestFolder = '';
                 if (source === 'local') {
@@ -1400,6 +1474,21 @@ window.App = (function() {
         if (versionImportHtml) {
             versionImportHtml.addEventListener('click', function() {
                 _importVersionManifestHtml();
+            });
+        }
+        var versionIdSearchBtn = document.getElementById('version-id-search-btn');
+        if (versionIdSearchBtn) {
+            versionIdSearchBtn.addEventListener('click', function() {
+                _searchVersionById();
+            });
+        }
+        var versionIdSearchInp = document.getElementById('version-id-search');
+        if (versionIdSearchInp) {
+            versionIdSearchInp.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    _searchVersionById();
+                }
             });
         }
 
@@ -1497,6 +1586,316 @@ window.App = (function() {
         });
     }
 
+    // Advanced depot picker: user-curated depot lists keyed by select id,
+    // shared between the store download modal and the home DDMod modal.
+    // _depotCustomFiles[appId][depotId] = selected top-level folder paths
+    // ([] or undefined = whole depot).
+    var _depotCustomPicks = {};
+    var _depotCustomFiles = {};
+    // Full expanded file lists (every ticked file at any depth), used for
+    // the "(N selected)" tag and for restoring the explorer selection.
+    var _depotCustomSelFiles = {};
+
+    function _initDepotAdvanced() {
+        var pickerSel = '', pickerAppId = '';
+        var _pickerDepots = [], _pickerResolvedName = '';
+
+        var _osNames = { windows: 'Windows', linux: 'Linux', macos: 'macOS', macosx: 'macOS', 'mac': 'macOS' };
+        function _rowHtml(d, gameName) {
+            var esc = Components.escapeHtml;
+            var os = (d.oslist || '').split(/[\s,]+/).filter(Boolean)
+                .map(function(s) {
+                    var k = s.toLowerCase();
+                    return _osNames[k] || k.charAt(0).toUpperCase() + k.slice(1);
+                })
+                .join(', ');
+            var label = d.name || (gameName ? gameName + (os ? ' - ' + os : '') : 'Depot ' + d.id);
+            var size = d.size ? Components.fmtBytes(d.size) : '&mdash;';
+            var selFiles = (_depotCustomSelFiles[String(pickerAppId)] || {})[d.id];
+            var nSel = selFiles ? selFiles.length : 0;
+            var fileTag = nSel ? ' <span style="opacity:0.65;font-size:10px;">(' + nSel + ' selected)</span>' : '';
+            return '<tr>' +
+                '<td><input type="checkbox" class="depot-pick" value="' + esc(d.id) + '"></td>' +
+                '<td><span class="depot-files-btn" data-depot="' + esc(d.id) + '" ' +
+                'style="cursor:pointer;color:var(--accent,#4a9eff);margin-right:6px;" ' +
+                'title="Pick which files to download">' +
+                '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-2px;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>' +
+                '</span>' + esc(label) + fileTag + '</td>' +
+                '<td style="width:110px;">' + (esc(os) || '&mdash;') + '</td>' +
+                '<td style="width:86px;text-align:right;">' + size + '</td></tr>';
+        }
+
+        function open(selectId, appId, gameName) {
+            if (!appId) {
+                Components.showToast('warning', 'No App ID. Select a game first.');
+                return;
+            }
+            pickerSel = selectId; pickerAppId = appId;
+            var title = document.getElementById('depot-picker-title');
+            if (title) title.textContent = 'Select Depots for ' + (gameName || ('App ' + appId));
+            var loading = document.getElementById('depot-picker-loading');
+            var empty = document.getElementById('depot-picker-empty');
+            var table = document.getElementById('depot-picker-table');
+            var ok = document.getElementById('depot-picker-ok');
+            loading.classList.remove('hidden');
+            empty.classList.add('hidden');
+            table.classList.add('hidden');
+            ok.disabled = true;
+            Bridge.callWithCallback('get_app_depots', appId, function(json) {
+                loading.classList.add('hidden');
+                var data;
+                try { data = JSON.parse(json || '{}'); } catch(e) { data = {}; }
+                var depots = data.depots || [];
+                if (!depots.length) { empty.classList.remove('hidden'); return; }
+                _pickerDepots = depots;
+                _pickerResolvedName = data.name || gameName || '';
+                _renderPickerRows(depots, _pickerResolvedName);
+                table.classList.remove('hidden');
+                ok.disabled = false;
+            });
+            Components.showModal('depot-picker-modal');
+        }
+
+        function _renderPickerRows(depots, resolvedName) {
+            // Keep in-session checkbox state so an explorer re-render
+            // doesn't reset depots the user just ticked.
+            var live = {};
+            document.querySelectorAll('#depot-picker-tbody .depot-pick').forEach(function(cb) {
+                live[cb.value] = cb.checked;
+            });
+            var saved = _depotCustomPicks[String(pickerAppId)] || [];
+            var tbody = document.getElementById('depot-picker-tbody');
+            tbody.innerHTML = depots.map(function(d) { return _rowHtml(d, resolvedName); }).join('');
+            document.querySelectorAll('#depot-picker-tbody .depot-pick').forEach(function(cb) {
+                cb.checked = (cb.value in live) ? live[cb.value] : saved.indexOf(cb.value) !== -1;
+            });
+        }
+
+        document.getElementById('dl-depot-advanced').addEventListener('click', function(e) {
+            e.preventDefault();
+            var appId = (document.getElementById('dl-ddmod') || {}).dataset.appid || '';
+            var nameEl = document.getElementById('download-modal-title');
+            var name = nameEl ? nameEl.textContent.replace(/^Download:\s*/, '').replace(/\s*\(\d+\)\s*$/, '') : '';
+            open('dl-target-os', appId, name);
+        });
+        document.getElementById('ddmod-home-depot-advanced').addEventListener('click', function(e) {
+            e.preventDefault();
+            open('ddmod-home-target-os', (document.getElementById('ddmod-home-appid') || {}).value || '', '');
+        });
+        document.getElementById('depot-picker-ok').addEventListener('click', function() {
+            var ids = Array.prototype.map.call(
+                document.querySelectorAll('.depot-pick:checked'),
+                function(cb) { return cb.value; });
+            if (!ids.length) {
+                Components.showToast('warning', 'Tick at least one depot.');
+                return;
+            }
+            _depotCustomPicks[String(pickerAppId)] = ids;
+            var sel = document.getElementById(pickerSel);
+            var opt = Array.prototype.filter.call(sel.options, function(o) {
+                return o.value === 'custom';
+            })[0];
+            if (!opt) {
+                opt = document.createElement('option');
+                opt.value = 'custom';
+                sel.appendChild(opt);
+            }
+            opt.textContent = 'Custom (' + ids.length + ')';
+            sel.value = 'custom';
+            sel.dispatchEvent(new Event('input'));
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            Components.hideModal('depot-picker-modal');
+        });
+        document.getElementById('depot-picker-steamdb').addEventListener('click', function() {
+            if (pickerAppId) Bridge.call('open_url', 'https://steamdb.info/app/' + pickerAppId + '/depots/');
+        });
+
+        // ── Per-depot file explorer modal ─────────────────────────────
+        var _exDepotId = '', _exTree = null, _exSel = null, _exDirty = false; // _exSel: Set of file paths
+
+        function _filesUnder(node) {
+            if (!node.children) return [node.path];
+            var out = [];
+            node.children.forEach(function(c) { out = out.concat(_filesUnder(c)); });
+            return out;
+        }
+
+        function _currentLuaPath() {
+            var homeSrc = document.querySelector('input[name="ddmod-home-source"]:checked');
+            if (homeSrc && homeSrc.value === 'local')
+                return (document.getElementById('ddmod-home-local-path') || {}).value || '';
+            var dlSrc = document.querySelector('input[name="dl-source"]:checked');
+            if (dlSrc && dlSrc.value === 'local')
+                return (document.getElementById('dl-local-lua-path') || {}).value || '';
+            return '';
+        }
+
+        document.getElementById('depot-picker-tbody').addEventListener('click', function(e) {
+            var btn = e.target.closest ? e.target.closest('.depot-files-btn') : null;
+            if (!btn) return;
+            e.stopPropagation();
+            var depotId = btn.dataset.depot;
+            var d = _pickerDepots.filter(function(x) { return x.id === depotId; })[0] || {};
+            _exDepotId = depotId;
+            _exTree = null; _exSel = null; _exDirty = false;
+            document.getElementById('depot-files-title').textContent =
+                'Files in depot ' + depotId + (d.name ? ' - ' + d.name : '');
+            document.getElementById('depot-files-empty').classList.add('hidden');
+            document.getElementById('depot-files-list').classList.add('hidden');
+            document.getElementById('depot-files-loading').classList.remove('hidden');
+            document.getElementById('depot-files-ok').disabled = true;
+            Components.showModal('depot-files-modal');
+            Bridge.call('fetch_depot_filetree', pickerAppId, depotId, _currentLuaPath());
+        });
+
+        function _exCollapse() {
+            // Maximal fully-selected paths: folders collapse to their prefix,
+            // partially-selected folders recurse into children.
+            var out = [];
+            (function walk(node, path) {
+                if (!node.children) { if (_exSel.has(path)) out.push(path); return; }
+                var files = _filesUnder(node);
+                var all = files.length > 0 && files.every(function(f) { return _exSel.has(f); });
+                if (all) { if (path) out.push(path); return; }
+                node.children.forEach(function(c) {
+                    walk(c, path ? path + '/' + c.name : c.name);
+                });
+            })(_exTree, '');
+            return out;
+        }
+
+        function _exFolderState(node, files) {
+            var n = 0;
+            for (var i = 0; i < files.length; i++) if (_exSel.has(files[i])) n++;
+            if (n === 0) return 'none';
+            return n === files.length ? 'all' : 'part';
+        }
+
+        function _exRenderNode(node, path, depth, container) {
+            var esc = Components.escapeHtml;
+            var isFolder = !!node.children;
+            var files = isFolder ? _filesUnder(node) : [path];
+            var state = isFolder ? _exFolderState(node, files) : (_exSel.has(path) ? 'all' : 'none');
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:2px 0;padding-left:' + (depth * 18) + 'px;';
+            var cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = state === 'all';
+            // Indeterminate must be set after checked: assigning .checked
+            // resets it, so the reverse order hides partial folder states.
+            cb.indeterminate = state === 'part';
+            cb.dataset.files = JSON.stringify(files);
+            cb.dataset.path = path;
+            var label = document.createElement('span');
+            label.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+                (isFolder ? 'font-weight:600;cursor:pointer;' : 'opacity:0.85;');
+            label.textContent = (isFolder ? (node.open ? '▾ ' : '▸ ') : '· ') + node.name;
+            label.title = path;
+            var size = document.createElement('span');
+            size.textContent = Components.fmtBytes(node.size);
+            size.style.cssText = 'opacity:0.6;min-width:70px;text-align:right;';
+            row.appendChild(cb); row.appendChild(label); row.appendChild(size);
+            container.appendChild(row);
+            if (isFolder) {
+                var kids = document.createElement('div');
+                kids.dataset.kidsFor = path;
+                container.appendChild(kids);
+                if (node.open) {
+                    node.children.forEach(function(c) {
+                        _exRenderNode(c, path ? path + '/' + c.name : c.name, depth + 1, kids);
+                    });
+                }
+                label.addEventListener('click', function() {
+                    node.open = !node.open;
+                    _exRerender();
+                });
+            }
+            cb.addEventListener('change', function() {
+                var on = cb.checked;
+                _exDirty = true;
+                cb.dataset.files && JSON.parse(cb.dataset.files).forEach(function(f) {
+                    if (on) _exSel.add(f); else _exSel.delete(f);
+                });
+                _exRerender();
+            });
+        }
+
+        function _exRerender() {
+            var list = document.getElementById('depot-files-list');
+            list.innerHTML = '';
+            _exTree.children.forEach(function(c) {
+                _exRenderNode(c, c.name, 0, list);
+            });
+        }
+
+        Bridge.on('depot_filetree_results', function(json) {
+            var data;
+            try { data = JSON.parse(json || '{}'); } catch(e) { return; }
+            if (String(data.depot_id) !== String(_exDepotId) || !_exDepotId) return;
+            var loading = document.getElementById('depot-files-loading');
+            var empty = document.getElementById('depot-files-empty');
+            var list = document.getElementById('depot-files-list');
+            var ok = document.getElementById('depot-files-ok');
+            loading.classList.add('hidden');
+            if (!data.ok) {
+                empty.textContent = data.error || 'Could not read this depot.';
+                empty.classList.remove('hidden');
+                list.classList.add('hidden');
+                ok.disabled = true;
+                return;
+            }
+            _exTree = data.tree;
+            if (!_exTree.children || !_exTree.children.length) {
+                empty.textContent = 'This depot is empty.';
+                empty.classList.remove('hidden');
+                ok.disabled = true;
+                return;
+            }
+            empty.classList.add('hidden');
+            // Reopen: restore the last explicit pick; first open: everything
+            // selected. An empty saved array is a real choice (nothing
+            // ticked), so presence of the key is the signal, not its length.
+            var savedSel = (_depotCustomSelFiles[String(pickerAppId)] || {})[_exDepotId];
+            _exSel = savedSel ? new Set(savedSel) : new Set(_filesUnder(_exTree));
+            _exRerender();
+            list.classList.remove('hidden');
+            ok.disabled = false;
+        });
+
+        document.getElementById('depot-files-deselect').addEventListener('click', function() {
+            if (!_exSel) return;
+            _exSel.clear();
+            _exDirty = true;
+            _exRerender();
+        });
+        document.getElementById('depot-files-ok').addEventListener('click', function() {
+            if (_exDepotId && _exTree && _exSel) {
+                var chosen = _exCollapse();
+                // Everything ticked = no filter at all.
+                if (_exSel.size === _filesUnder(_exTree).length) chosen = [];
+                if (!_depotCustomFiles[String(pickerAppId)]) _depotCustomFiles[String(pickerAppId)] = {};
+                _depotCustomFiles[String(pickerAppId)][_exDepotId] = chosen;
+                if (!_depotCustomSelFiles[String(pickerAppId)]) _depotCustomSelFiles[String(pickerAppId)] = {};
+                _depotCustomSelFiles[String(pickerAppId)][_exDepotId] = Array.from(_exSel);
+                if (_exDirty) {
+                    var _dcb = document.querySelector(
+                        '#depot-picker-tbody .depot-pick[value="' + _exDepotId + '"]');
+                    if (_dcb) _dcb.checked = true;
+                }
+                if (chosen.length === 0 && _exSel.size === 0)
+                    Components.showToast('info', 'Nothing selected - the whole depot will be downloaded.');
+                _renderPickerRows(_pickerDepots, _pickerResolvedName);
+            }
+            _exDepotId = '';
+            Components.hideModal('depot-files-modal');
+        });
+
+        // Lets _populateDepotOsOptions re-add the Custom row on rebuild.
+        window._depotCustomHook = function(selectId, appId) {
+            return _depotCustomPicks[String(appId)] || null;
+        };
+    }
+
     function _startDdmodDownload(appId, source, luaPath, manifestFolder, targetOs, destinationPath) {
         var dest = (destinationPath || '').trim();
         if (!dest) {
@@ -1504,8 +1903,19 @@ window.App = (function() {
             return;
         }
         Bridge.call('set_active_library', dest);
-        Components.showToast('info', 'Starting DDMod download for App ' + appId + '...');
-        Bridge.call('download_game_ddmod', appId, source, luaPath || '', manifestFolder || '', targetOs || '');
+        Components.showToast('info', 'Starting native download for App ' + appId + '...');
+        if (window.Downloads) Downloads.setSource(appId, source);
+        var customJson = targetOs === 'custom'
+            ? JSON.stringify(_depotCustomPicks[String(appId)] || []) : '';
+        var filesJson = '';
+        if (targetOs === 'custom') {
+            var _fmap = _depotCustomFiles[String(appId)] || {};
+            var _picked = _depotCustomPicks[String(appId)] || [];
+            var _ff = {};
+            _picked.forEach(function(d) { if ((_fmap[d] || []).length) _ff[d] = _fmap[d]; });
+            if (Object.keys(_ff).length) filesJson = JSON.stringify(_ff);
+        }
+        Bridge.call('download_game_ddmod', appId, source, luaPath || '', manifestFolder || '', targetOs || '', '', '', customJson, filesJson);
     }
 
     function _openSteamHomeModal(appId, gameName) {
@@ -1531,8 +1941,9 @@ window.App = (function() {
         if (recentRow) recentRow.style.display = 'none';
         var updateChk = document.getElementById('steam-home-request-update');
         if (updateChk) updateChk.checked = false;
-        var firstRadio = document.querySelector('input[name="steam-home-source"][value="oureveryday"]');
+        var firstRadio = document.querySelector('input[name="steam-home-source"][value="freelua"]');
         if (firstRadio) firstRadio.checked = true;
+        _applySourceAutoPick('steam-home-source');
         Bridge.callSync('get_recent_lua_files', function(json) {
             var files;
             try { files = JSON.parse(json || '[]'); } catch(e) { files = []; }
@@ -1641,8 +2052,10 @@ window.App = (function() {
         if (mfRow) mfRow.style.display = 'none';
         if (mfInp) mfInp.value = '';
         if (destInp) destInp.value = '';
-        var firstRadio = document.querySelector('input[name="ddmod-home-source"][value="oureveryday"]');
+        var firstRadio = document.querySelector('input[name="ddmod-home-source"][value="freelua"]');
         if (firstRadio) firstRadio.checked = true;
+        _applySourceAutoPick('ddmod-home-source');
+        Components.populateDepotOsOptions('ddmod-home-target-os', appId);
 
         Bridge.callSync('get_recent_lua_files', function(json) {
             var files;
@@ -1679,8 +2092,67 @@ window.App = (function() {
         Components.showToast('info', 'Starting download for App ' + appId + '...');
         if (mode === 'fastest') {
             var src = source || 'hubcap';
+            if (window.Downloads) Downloads.setSource(appId, src);
             Bridge.call('download_game_with_source', appId, src, requestUpdate || '0');
         }
+    }
+
+    function _fmtVersionDate(d) {
+        if (!d || d === '0000-00-00') return 'Unknown date';
+        if (/^\d{11,}$/.test(String(d))) return 'Archived';  // GID-keyed row; short form added by caller
+        var parts = String(d).split('-');
+        if (parts.length !== 3 || !/^\d{4}$/.test(parts[0]) || !/^\d{2}$/.test(parts[1]) || !/^\d{2}$/.test(parts[2])) return d;
+        var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+        return months[parseInt(parts[1], 10) - 1] + ' ' + parseInt(parts[2], 10) + ', ' + parts[0];
+    }
+
+    function _renderVersionList(groups) {
+        var list = document.getElementById('version-list');
+        if (!list) return;
+        list.classList.remove('hidden');
+        list.innerHTML = '';
+        var wantBid = String(window._olderVersionCrackBuildId || '');
+        var real = (groups || []).filter(function(g) { return g.date && g.date !== '0000-00-00'; });
+        var undated = (groups || []).filter(function(g) { return !g.date || g.date === '0000-00-00'; });
+        if (!real.length && !undated.length) {
+            list.innerHTML = '<div style="padding:14px;font-size:12px;opacity:0.7;">No version history found. Use "Advanced" below to enter manifest IDs manually.</div>';
+            return;
+        }
+        real.concat(undated).forEach(function(g) {
+            var gi = groups.indexOf(g);
+            var row = document.createElement('label');
+            row.className = 'download-option';
+            row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:10px 12px;margin-bottom:6px;cursor:pointer;';
+            var isLatest = gi === 0;
+            var title = _fmtVersionDate(g.date);
+            var isGidRow = /^\d{11,}$/.test(String(g.date));
+            if (isGidRow) title += ' · GID ' + String(g.date).replace(/^0+/, '').slice(0, 6);
+            var sub = [];
+            var nDep = Object.keys((g.entries || []).reduce(function(m, e) { m[e.depot_id] = 1; return m; }, {})).length;
+            if (g.branch && g.branch !== 'public') sub.push(g.branch);
+            sub.push(nDep === 1 ? '1 depot' : nDep + ' depots');
+            if (g.source) sub.push(g.source);
+            var bidTxt = g.build_id ? 'Build ' + g.build_id : '';
+            var preselect = wantBid && g.build_id === wantBid;
+            row.innerHTML =
+                '<input type="radio" name="version-pick" class="version-radio" data-group="' + gi + '"' + (preselect ? ' checked' : '') + '>' +
+                '<div style="flex:1;">' +
+                    '<div style="font-weight:600;font-size:13px;">' + Components.escapeHtml(title) +
+                    (isLatest ? ' <span style="font-size:10px;color:var(--accent);">(latest)</span>' : '') +
+                    (preselect ? ' <span style="font-size:10px;color:#4caf50;">(crack build)</span>' : '') +
+                    '</div>' +
+                    '<div style="font-size:11px;opacity:0.65;">' + Components.escapeHtml(sub.join(' · ')) + (bidTxt ? ' · ' + Components.escapeHtml(bidTxt) : '') + '</div>' +
+                '</div>';
+            list.appendChild(row);
+        });
+        list.onchange = function(e) {
+            if (!e.target.classList.contains('version-radio')) return;
+            var dlBtn = document.getElementById('version-download');
+            if (dlBtn) dlBtn.disabled = false;
+        };
+        var pre = list.querySelector('.version-radio:checked');
+        var dlBtn = document.getElementById('version-download');
+        if (pre && dlBtn) dlBtn.disabled = false;
     }
 
     function _renderVersionGroups(groups, options) {
@@ -1811,6 +2283,34 @@ window.App = (function() {
         var manualInp = document.getElementById('version-manual-input');
         var dlBtn = document.getElementById('version-download');
         var session = _versionHistorySession;
+        window._olderVersionCrackBuildId = window._olderVersionCrackBuildId || '';
+
+        var adv = document.getElementById('version-advanced');
+        var advToggle = document.getElementById('version-advanced-toggle');
+        var listEl = document.getElementById('version-list');
+        if (adv) adv.classList.add('hidden');
+        if (advToggle) advToggle.textContent = 'Advanced: pick depots manually';
+        if (listEl) listEl.innerHTML = '';
+        if (advToggle && !advToggle.dataset.wired) {
+            advToggle.dataset.wired = '1';
+            advToggle.addEventListener('click', function() {
+                if (!adv) return;
+                var show = adv.classList.toggle('hidden') === false;
+                advToggle.textContent = show ? 'Hide advanced' : 'Advanced: pick depots manually';
+                var manBtn = document.getElementById('version-manual-download');
+                if (manBtn) manBtn.style.display = show ? '' : 'none';
+                var dlBtn = document.getElementById('version-download');
+                if (dlBtn) {
+                    if (show) {
+                        var cb = document.getElementById('version-tbody');
+                        dlBtn.disabled = !(cb && cb.querySelectorAll('.version-check:checked').length);
+                    } else {
+                        var r = document.querySelector('#version-list .version-radio:checked');
+                        dlBtn.disabled = !r;
+                    }
+                }
+            });
+        }
         window._versionGroupsData = [];
 
         if (loading) loading.classList.remove('hidden');
@@ -1832,6 +2332,7 @@ window.App = (function() {
             try {
                 var groups = JSON.parse(json);
                 window._versionGroupsData = groups;
+                _renderVersionList(groups);
                 _renderVersionGroups(groups, { expanded: false });
             } catch(e) {
                 Components.showToast('error', 'Failed to load version history');
@@ -1846,24 +2347,155 @@ window.App = (function() {
         var dlBtn = document.getElementById('version-download');
         var appId = dlBtn ? dlBtn.dataset.appid : '';
         var tbody = document.getElementById('version-tbody');
-        if (!tbody || !appId) return;
+        if (!appId) return;
 
-        var editDiv = document.getElementById('version-depot-edit');
-        var editActive = editDiv && !editDiv.classList.contains('hidden');
+        var adv = document.getElementById('version-advanced');
+        var advActive = adv && !adv.classList.contains('hidden');
 
         var manifest_override = {};
-        if (editActive) {
-            manifest_override = _getDepotEditOverrides();
+        var selectedBuildId = '';
+        var usedRadio = false;
+        if (advActive && tbody) {
+            var editDiv = document.getElementById('version-depot-edit');
+            var editOn = editDiv && !editDiv.classList.contains('hidden');
+            if (editOn) {
+                manifest_override = _getDepotEditOverrides();
+            } else {
+                tbody.querySelectorAll('.version-check:checked').forEach(function(cb) {
+                    manifest_override[cb.dataset.depot] = cb.dataset.manifest;
+                });
+            }
         } else {
-            tbody.querySelectorAll('.version-check:checked').forEach(function(cb) {
-                manifest_override[cb.dataset.depot] = cb.dataset.manifest;
-            });
+            var radio = document.querySelector('#version-list .version-radio:checked');
+            if (radio) {
+                usedRadio = true;
+                var g = (window._versionGroupsData || [])[parseInt(radio.dataset.group, 10)];
+                (g && g.entries || []).forEach(function(e) {
+                    manifest_override[String(e.depot_id)] = String(e.manifest_id);
+                });
+                // Use the group the user actually picked, not a reverse
+                // manifest-ID guess: an unchanged depot (e.g. a static
+                // redistributable) can share its manifest with the newest
+                // group, which would make the guess resolve to the wrong
+                // (newest) build.
+                selectedBuildId = String((g && g.build_id) || '');
+            }
         }
         if (!Object.keys(manifest_override).length) {
-            Components.showToast('warning', 'Select at least one depot or use Manual IDs.');
+            Components.showToast('warning', 'Select a version first.');
             return;
         }
-        _downloadVersionWithOverride(appId, manifest_override);
+        // The reverse manifest-ID guess is only meaningful when there's no
+        // single selected group to read a build_id from (Advanced/manual
+        // picks can span depots from different builds). When the radio path
+        // was used but the group's own build_id is unknown (SteamDB has no
+        // patch-notes date for many apps), guessing via the heuristic risks
+        // landing on some other build's ID entirely — leave it blank instead
+        // so process_from_store falls back to its own "unknown" handling
+        // rather than confidently stamping a wrong build.
+        var buildId = usedRadio ? selectedBuildId : (selectedBuildId || _buildIdForOverride(manifest_override));
+        _downloadVersionWithOverride(appId, manifest_override, buildId);
+    }
+
+    // Search box in the version picker: numeric input is either a manifest
+    // GID (19+ digits, selects the archived row containing it) or a build
+    // ID (shorter, selects the matching dated row; falls back to the
+    // DepotBox build-details lookup that pins the build + reloads Steam).
+    function _searchVersionById() {
+        var inp = document.getElementById('version-id-search');
+        var dlBtn = document.getElementById('version-download');
+        var raw = inp ? inp.value.replace(/[^0-9]/g, '') : '';
+        if (!raw) {
+            Components.showToast('warning', 'Enter a Manifest GID or Build ID.');
+            return;
+        }
+        var groups = window._versionGroupsData || [];
+
+        if (raw.length <= 12) {
+            for (var i = 0; i < groups.length; i++) {
+                if (String(groups[i].build_id || '') === raw) {
+                    var radio = document.querySelector('#version-list .version-radio[data-group="' + i + '"]');
+                    if (radio) {
+                        radio.checked = true;
+                        radio.dispatchEvent(new Event('change', { bubbles: true }));
+                        radio.scrollIntoView({ block: 'center' });
+                        Components.showToast('success', 'Found version with build ' + raw + ' — selected.');
+                        return;
+                    }
+                }
+            }
+            // Not in history: resolve depots via the DepotBox build-details
+            // API and pin them (same flow as the Downgrade tab).
+            var appId = dlBtn ? dlBtn.dataset.appid : '';
+            if (!appId) return;
+            _withLibraryPick(function() {
+                Components.showToast('info', 'Starting download of build ' + raw + '...');
+                Bridge.call('download_older_version_auto', appId, raw);
+                Components.hideModal('version-modal');
+            });
+            return;
+        }
+
+        // Manifest GID: check advanced table checkboxes first, then radio rows.
+        var hit = null;
+        for (var j = 0; j < groups.length && !hit; j++) {
+            var entries = groups[j].entries || [];
+            for (var k = 0; k < entries.length; k++) {
+                if (String(entries[k].manifest_id) === raw) { hit = { group: j, entry: entries[k] }; break; }
+            }
+        }
+        if (!hit) {
+            Components.showToast('warning', 'No version in history contains manifest GID ' + raw + '. Try Advanced to enter it manually.');
+            return;
+        }
+        var cb = document.querySelector('#version-tbody .version-check[data-depot="' + hit.entry.depot_id + '"][data-manifest="' + hit.entry.manifest_id + '"]');
+        if (cb) {
+            cb.checked = true;
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+            cb.scrollIntoView({ block: 'center' });
+            var hdr = document.querySelector('#version-table .version-group-header[data-group="vg-' + hit.group + '"]');
+            if (hdr) hdr.click();
+            // The simple radio list is what Download Selected reads when
+            // Advanced is hidden; keep both in sync so the row shows
+            // selected either way.
+            var radioSync = document.querySelector('#version-list .version-radio[data-group="' + hit.group + '"]');
+            if (radioSync) {
+                radioSync.checked = true;
+                radioSync.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        } else {
+            var radio2 = document.querySelector('#version-list .version-radio[data-group="' + hit.group + '"]');
+            if (radio2) {
+                radio2.checked = true;
+                radio2.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            var adv2 = document.getElementById('version-advanced');
+            if (adv2 && adv2.classList.contains('hidden')) {
+                var tg = document.getElementById('version-advanced-toggle');
+                if (tg) tg.click();
+            }
+        }
+        Components.showToast('success', 'Selected the version containing GID ' + raw + '.');
+    }
+
+    // The chosen version's build ID comes from the depot-history group that
+    // owns the selected manifest GIDs. Without it the ACF gets stamped with
+    // the live public build, so crack checks and Steam keep demanding an
+    // update after a downgrade.
+    function _buildIdForOverride(override) {
+        var groups = window._versionGroupsData || [];
+        for (var i = 0; i < groups.length; i++) {
+            var g = groups[i];
+            if (!g.build_id) continue;
+            var entries = g.entries || [];
+            for (var j = 0; j < entries.length; j++) {
+                var e = entries[j];
+                if (override[String(e.depot_id)] === String(e.manifest_id)) {
+                    return String(g.build_id);
+                }
+            }
+        }
+        return String(window._olderVersionCrackBuildId || '');
     }
 
     function _downloadManualVersion() {
@@ -1873,22 +2505,29 @@ window.App = (function() {
         var raw = inp ? inp.value : '';
         if (!appId) return;
         var manifest_override = {};
+        var manualBuildId = '';
         raw.split(/\r?\n/).forEach(function(line) {
             var clean = (line || '').trim();
             if (!clean || clean.charAt(0) === '#') return;
-            var parts = clean.split(/[=,\s:]+/).filter(Boolean);
+            var parts = clean.split(/[=,\s:-]+/).filter(Boolean);
             if (parts.length < 2) return;
-            var depot = parts[0].trim();
-            var gid = parts[1].trim();
+            // 3 fields = buildid-depot-manifest; 2 fields = depot-manifest
+            // (no known build), same as before this option was added.
+            var buildid = parts.length >= 3 ? parts[0].trim() : '';
+            var depot = parts.length >= 3 ? parts[1].trim() : parts[0].trim();
+            var gid = parts.length >= 3 ? parts[2].trim() : parts[1].trim();
             if (/^\d+$/.test(depot) && /^\d+$/.test(gid)) {
                 manifest_override[depot] = gid;
+                if (!manualBuildId && /^\d+$/.test(buildid)) {
+                    manualBuildId = buildid;
+                }
             }
         });
         if (!Object.keys(manifest_override).length) {
-            Components.showToast('warning', 'Enter at least one line like 939851=2233225956230312354.');
+            Components.showToast('warning', 'Enter at least one line like 24424450-3751951-4397710407098141927.');
             return;
         }
-        _downloadVersionWithOverride(appId, manifest_override);
+        _downloadVersionWithOverride(appId, manifest_override, manualBuildId);
     }
 
     function _importVersionManifestHtml() {
@@ -1933,20 +2572,23 @@ window.App = (function() {
                 });
                 if (filtered.length) {
                     added += filtered.length;
-                    _versionImportedGroups.push({
+                    var gObj = {
                         label: group.label || 'Imported HTML',
                         date: group.date || 'Imported',
                         branch: group.branch || 'manual',
                         source: group.source || 'Imported HTML',
                         entries: filtered
-                    });
+                    };
+                    _versionImportedGroups.push(gObj);
+                    window._versionGroupsData = (window._versionGroupsData || []).concat([gObj]);
                 }
             });
             if (!added) {
                 Components.showToast('warning', 'Those depot IDs are already listed.');
                 return;
             }
-            _renderVersionGroups(_versionImportedGroups, { expanded: true });
+            _renderVersionList(window._versionGroupsData);
+            _renderVersionGroups(window._versionGroupsData, { expanded: true });
             Components.showToast('success', result.message || 'Imported depot manifest IDs');
         });
     }
@@ -1959,19 +2601,37 @@ window.App = (function() {
         var addManifest = document.getElementById('version-edit-add-manifest');
         var addBtn = document.getElementById('version-edit-add-btn');
         var tbody = document.getElementById('version-edit-tbody');
+        var dlBtn = document.getElementById('version-download');
         if (!editBtn || !editDiv) return;
+
+        function _syncDlBtnForEditMode() {
+            if (!dlBtn) return;
+            if (editDiv.classList.contains('hidden')) {
+                var checked = document.querySelectorAll('.version-check:checked');
+                dlBtn.disabled = checked.length === 0;
+            } else {
+                dlBtn.disabled = Object.keys(_getDepotEditOverrides()).length === 0;
+            }
+        }
 
         editBtn.addEventListener('click', function() {
             var groupsData = window._versionGroupsData || [];
             _populateDepotEditTable(groupsData);
             editDiv.classList.toggle('hidden');
             editBtn.textContent = editDiv.classList.contains('hidden') ? 'Edit Depots' : 'Editing...';
+            _syncDlBtnForEditMode();
         });
+
+        if (tbody) {
+            tbody.addEventListener('input', _syncDlBtnForEditMode);
+            tbody.addEventListener('click', _syncDlBtnForEditMode);
+        }
 
         if (doneBtn) {
             doneBtn.addEventListener('click', function() {
                 editDiv.classList.add('hidden');
                 if (editBtn) editBtn.textContent = 'Edit Depots';
+                _syncDlBtnForEditMode();
             });
         }
 
@@ -1983,6 +2643,7 @@ window.App = (function() {
                 _addDepotEditRow(tbody, depot, manifest);
                 addDepot.value = '';
                 addManifest.value = '';
+                _syncDlBtnForEditMode();
             });
         }
     }
@@ -2043,38 +2704,53 @@ window.App = (function() {
         return overrides;
     }
 
-    function _downloadVersionWithOverride(appId, manifest_override) {
-        Components.hideModal('version-modal');
-        var method = window._olderVersionMethod || 'ddmod';
-        var source = window._olderVersionSource || 'oureveryday';
+    function _normalizeLibPath(p) {
+        return String(p || '').replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    }
 
-        var doDownload = function() {
-            if (method === 'steam_native') {
-                Bridge.call('download_game_version_native', appId, JSON.stringify(manifest_override), source);
-                Components.showToast('info', 'Setting up Steam Native download for App ' + appId + '...');
-            } else {
-                Bridge.call('download_game_version', appId, JSON.stringify(manifest_override), source);
-                Components.showToast('info', 'Downloading specific version of App ' + appId + '...');
-            }
-        };
-
-        if (method === 'steam_native') {
-            doDownload();
-            return;
-        }
-
+    // Shows a warning under the DDMod destination field when the chosen
+    // folder isn't one of Steam's registered libraries — Steam won't pick
+    // up an install there unless the folder is added as a library.
+    function _checkDdmodDestOutsideLibraries(path, warningElId) {
+        var warn = document.getElementById(warningElId);
+        if (!warn) return;
         Bridge.callSync('get_steam_libraries', function(json) {
             var libs;
             try { libs = JSON.parse(json || '[]'); } catch(e) { libs = []; }
+            var target = _normalizeLibPath(path);
+            var isKnown = libs.some(function(lib) { return _normalizeLibPath(lib) === target; });
+            warn.classList.toggle('hidden', isKnown);
+        });
+    }
 
+    function _withLibraryPick(cb) {
+        Bridge.callSync('get_steam_libraries', function(json) {
+            var libs;
+            try { libs = JSON.parse(json || '[]'); } catch(e) { libs = []; }
             if (libs.length <= 1) {
                 if (libs.length === 1) Bridge.call('set_active_library', libs[0]);
-                doDownload();
+                cb();
             } else {
                 Components.showLibraryModal(libs, function(selectedLib) {
                     Bridge.call('set_active_library', selectedLib);
-                    doDownload();
+                    cb();
                 });
+            }
+        });
+    }
+
+    function _downloadVersionWithOverride(appId, manifest_override, buildId) {
+        Components.hideModal('version-modal');
+        var method = window._olderVersionMethod || 'ddmod';
+        var source = window._olderVersionSource || 'freelua';
+
+        _withLibraryPick(function() {
+            if (method === 'steam_native') {
+                Bridge.call('download_game_version_native', appId, JSON.stringify(manifest_override), source, buildId || '');
+                Components.showToast('info', 'Setting up Steam Native download for App ' + appId + '...');
+            } else {
+                Bridge.call('download_game_version', appId, JSON.stringify(manifest_override), source, buildId || '');
+                Components.showToast('info', 'Downloading specific version of App ' + appId + '...');
             }
         });
     }
@@ -2131,6 +2807,14 @@ window.App = (function() {
     function _getSelectedGameId() {
         var select = document.getElementById('home-game-select');
         return select ? select.value : '';
+    }
+
+    function _getSelectedGameName() {
+        var select = document.getElementById('home-game-select');
+        if (!select || !select.value) return '';
+        var opt = select.options[select.selectedIndex];
+        var text = opt ? (opt.textContent || '') : '';
+        return text.replace(/\s*\(\d+\)\s*$/, '').trim();
     }
 
     function _renderLetUpdatesList(games) {
@@ -2301,14 +2985,52 @@ window.App = (function() {
             return;
         }
         if (action === 'linux_setup') {
-            Components.showToast('info', 'Running Linux setup...');
-            Bridge.call('linux_setup_now');
+            Bridge.callSync('steam_is_running', function(running) {
+                if (running === 'true') {
+                    Components.showConfirm(
+                        'Steam is running',
+                        'Linux setup closes Steam before installing. Save your game and continue?',
+                        function() {
+                            Components.showToast('info', 'Running Linux setup...');
+                            Bridge.call('linux_setup_now');
+                        },
+                        null, 'Close Steam', 'Cancel'
+                    );
+                } else {
+                    Components.showToast('info', 'Running Linux setup...');
+                    Bridge.call('linux_setup_now');
+                }
+            });
             return;
         }
 
         if (action === 'fix_slssteam_hash') {
-            Components.showToast('info', 'Fixing SLSsteam hash issue...');
-            Bridge.call('fix_slssteam_hash');
+            Bridge.callSync('steam_is_running', function(running) {
+                if (running === 'true') {
+                    Components.showConfirm(
+                        'Steam is running',
+                        'The hash fix closes Steam while it resets the injection. Save your game and continue?',
+                        function() {
+                            Components.showToast('info', 'Fixing SLSsteam hash issue...');
+                            Bridge.call('fix_slssteam_hash');
+                        },
+                        null, 'Close Steam', 'Cancel'
+                    );
+                } else {
+                    Components.showToast('info', 'Fixing SLSsteam hash issue...');
+                    Bridge.call('fix_slssteam_hash');
+                }
+            });
+            return;
+        }
+
+        if (action === 'patch_gaming_mode') {
+            Components.showToast('info', 'Patching Gaming Mode (steam-jupiter)...');
+            Bridge.call('patch_gaming_mode');
+            // Gaming Mode implies SafeMode should be on too.
+            Bridge.callSync('enable_deck_safe_mode', function(ok) {
+                if (ok) Components.showToast('success', 'SafeMode enabled in SLSsteam config.');
+            });
             return;
         }
 
@@ -2410,8 +3132,18 @@ window.App = (function() {
             'download_games', 'download_manifests', 'recent_lua', 'update_manifests',
             'mute_toggle', 'remove_game', 'context_menu', 'applist_menu',
             'check_updates', 'scan_library', 'analytics', 'auto_lc_setup', 'lc_online_fix',
-            'steam_updates', 'let_updates', 'fix_slssteam_hash'
+            'steam_updates', 'let_updates', 'fix_slssteam_hash', 'patch_gaming_mode'
         ];
+        // Start Menu entry uses a dedicated slot, not run_game_action
+        if (action === 'start_menu') {
+            var smId = _getSelectedGameId();
+            if (_outsideMode || !smId) {
+                Components.showToast('warning', 'Select a game from the Steam library first.');
+                return;
+            }
+            Bridge.call('create_start_menu_entry', smId, _getSelectedGameName());
+            return;
+        }
         // Outside-Steam game action
         if (_outsideMode && nonGameActions.indexOf(action) === -1) {
             var gamePath     = (document.getElementById('outside-path-display') || {}).value || '';

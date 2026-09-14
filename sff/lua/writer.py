@@ -49,24 +49,6 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def _normalise_manifest_map(manifest_map: Optional[dict]) -> dict[str, str]:
-    if not manifest_map:
-        return {}
-    clean: dict[str, str] = {}
-    for depot_id, manifest_id in manifest_map.items():
-        depot_str = str(depot_id).strip()
-        manifest_str = str(manifest_id).strip()
-        if depot_str.isdigit() and manifest_str.isdigit():
-            clean[depot_str] = manifest_str
-    return clean
-
-
-def _manifest_map_for_lua(lua: LuaParsedInfo, manifest_override: Optional[dict]) -> dict[str, str]:
-    return _normalise_manifest_map(manifest_override) or _normalise_manifest_map(
-        getattr(lua, "manifest_overrides", {}) or {}
-    )
-
-
 @dataclass
 
 class ACFWriter:
@@ -90,16 +72,15 @@ class ACFWriter:
         do_write_acf = True
         if acf_file.exists():
             do_write_acf = not prompt_confirm(
-                ".acf file found. Are you updating a game you already have installed"
-                " or is this a new installation?",
-                true_msg="Update",
-                false_msg="New",
+                f"An existing install of this game was found (appmanifest_{lua.app_id}.acf)."
+                "\n\nIs this a fresh installation of the game?",
+                true_msg="Fresh install",
+                false_msg="Already installed",
             )
         if do_write_acf:
             app_name = get_game_name(lua.app_id)
             app_id_str = str(lua.app_id)
             installdir = sanitize_filename(app_name).replace("'", "").strip()
-            manifest_map = _manifest_map_for_lua(lua, manifest_override)
             acf_file.parent.mkdir(parents=True, exist_ok=True)
             if not installdir:
                 installdir = app_id_str
@@ -129,22 +110,9 @@ class ACFWriter:
                 "ScheduledAutoUpdate": "0",
                 "DownloadType": "1",
             }
-            if manifest_map:
-                depot_list = list(manifest_map.items())
-                installed = {}
-                for i, (depot_id, manifest_id) in enumerate(depot_list):
-                    depot_size = str(size_on_disk) if i == 0 and size_on_disk else "0"
-                    installed[str(depot_id)] = {"manifest": str(manifest_id), "size": depot_size}
-                app_state["InstalledDepots"] = installed
-                print(
-                    f"InstalledDepots set for {len(manifest_map)} depot(s) -> "
-                    + ", ".join(
-                        f"{d}:{m}" for d, m in list(manifest_map.items())[:3]
-                    )
-                    + ("..." if len(manifest_map) > 3 else "")
-                )
+            app_state["InstalledDepots"] = {}
             acf_contents = {"AppState": app_state}
-            vdf_dump(acf_file, acf_contents)
+            vdf_dump(acf_file, acf_contents, tabbed=True)
             try:
                 if sys.platform != "win32":
                     os.chmod(acf_file, 0o444)
@@ -171,7 +139,6 @@ class ACFWriter:
         app_name = get_game_name(lua.app_id)
         app_id_str = str(lua.app_id)
         installdir = sanitize_filename(app_name).replace("'", "").strip()
-        manifest_map = _manifest_map_for_lua(lua, manifest_override)
         if not installdir:
             installdir = app_id_str
             print(
@@ -183,7 +150,7 @@ class ACFWriter:
         acf_file.parent.mkdir(parents=True, exist_ok=True)
         app_state: dict = {
             "appid": app_id_str,
-            "universe": "1",
+            "Universe": "1",
             "name": app_name,
             "StateFlags": "4",
             "installdir": installdir,
@@ -192,8 +159,8 @@ class ACFWriter:
             "StagingSize": "0",
             "buildid": str(buildid),
             "UpdateResult": "0",
-            "BytesToDownload": str(size_on_disk),
-            "BytesDownloaded": str(size_on_disk),
+            "BytesToDownload": "0",
+            "BytesDownloaded": "0",
             "BytesToStage": "0",
             "BytesStaged": "0",
             "TargetBuildID": str(buildid),
@@ -201,26 +168,12 @@ class ACFWriter:
             "AllowOtherDownloadsWhileRunning": "0",
             "ScheduledAutoUpdate": "0",
             "DownloadType": "1",
+            "InstalledDepots": {},
+            "UserConfig": {"language": "english"},
+            "MountedConfig": {"language": "english"},
         }
-        if manifest_map:
-            if empty_depots:
-                app_state["InstalledDepots"] = {}
-            else:
-                depot_list = list(manifest_map.items())
-                installed = {}
-                for i, (depot_id, manifest_id) in enumerate(depot_list):
-                    depot_size = str(size_on_disk) if i == 0 and size_on_disk else "0"
-                    installed[str(depot_id)] = {"manifest": str(manifest_id), "size": depot_size}
-                app_state["InstalledDepots"] = installed
-            print(
-                f"InstalledDepots set for {len(manifest_map)} depot(s) -> "
-                + ", ".join(
-                    f"{d}:{m}" for d, m in list(manifest_map.items())[:3]
-                )
-                + ("..." if len(manifest_map) > 3 else "")
-            )
         acf_contents = {"AppState": app_state}
-        vdf_dump(acf_file, acf_contents)
+        vdf_dump(acf_file, acf_contents, tabbed=True)
         try:
             os.chmod(acf_file, 0o444)
         except OSError:
@@ -256,7 +209,7 @@ class ACFWriter:
             except (ValueError, TypeError):
                 pass
             if patched:
-                vdf_dump(acf_file, data)
+                vdf_dump(acf_file, data, tabbed=True)
                 try:
                     if sys.platform != "win32":
                         os.chmod(acf_file, 0o444)
@@ -296,7 +249,7 @@ class ACFWriter:
             # them just causes repeated "Access Denied" failures.
             if "WorkshopItemDetails" in ws:
                 ws["WorkshopItemDetails"] = {}
-            vdf_dump(ws_acf, data)
+            vdf_dump(ws_acf, data, tabbed=True)
             try:
                 if sys.platform != "win32":
                     os.chmod(ws_acf, 0o444)
@@ -339,7 +292,7 @@ class ACFWriter:
                 if app_state.get(key, clean_val) != clean_val:
                     app_state[key] = clean_val
             data["AppState"] = app_state
-            vdf_dump(acf_file, data)
+            vdf_dump(acf_file, data, tabbed=True)
             try:
                 if sys.platform != "win32":
                     os.chmod(acf_file, 0o444)
@@ -370,7 +323,7 @@ class ConfigVDFWriter:
                 depot_id = pair.depot_id
                 dec_key = pair.decryption_key
                 if dec_key == "":
-                    logger.debug(f"Skipping {depot_id} because it's not a depot")
+                    logger.debug(f"Skipping {depot_id} because it has no decryption key")
                     continue
                 print(
                     f"Depot {depot_id} has decryption key {dec_key}... ",

@@ -229,6 +229,11 @@ def _bridge_dlc_check_get_list(bridge, app_id):
                     return _mk().get_single_app_info(base_id, quick=True)
                 _ex = ThreadPoolExecutor(max_workers=1)
                 try:
+                    # listofdlc changes when new DLC ships; the persistent
+                    # cache serves app info stale-forever, so force a
+                    # refetch of the parent before reading its DLC list.
+                    from sff.network.steam_client import invalidate_app_info
+                    invalidate_app_info(base_id)
                     _fut = _ex.submit(_fetch_base_info)
                     try:
                         base_info = _fut.result(timeout=45)
@@ -704,7 +709,17 @@ def _bridge_let_updates_set_helper(bridge, enabled):
     try:
         from sff.lua.update_pins import set_helper_enabled
 
-        return json.dumps(set_helper_enabled(bridge._steam_path, bool(enabled)))
+        result = set_helper_enabled(bridge._steam_path, bool(enabled))
+        # The startup default re-adds a missing helper; a deliberate
+        # removal must survive restarts, an add must clear that opt-out.
+        if result.get("ok"):
+            try:
+                from sff.core.storage.settings import set_setting
+                from sff.core.structs import Settings
+                set_setting(Settings.LET_UPDATE_HELPER_DISABLED, not bool(enabled))
+            except Exception:
+                logger.debug("could not persist helper opt-out flag", exc_info=True)
+        return json.dumps(result)
     except Exception as e:
         logger.exception("let_updates_set_helper failed: %s", e)
         return json.dumps({"ok": False, "error": str(e), "enabled": False})
@@ -933,7 +948,7 @@ def _bridge_lure_fix_acf(bridge, app_id):
             except Exception:
                 pass
             acf_data["AppState"] = state
-            vdf_dump(acf_path, acf_data)
+            vdf_dump(acf_path, acf_data, tabbed=True)
             try:
                 # Windows must keep ACFs writable for Steam updates.
                 if sys.platform != "win32":
@@ -1370,6 +1385,15 @@ def _bridge_get_disk_usage(bridge, path):
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 _DISK_POOL = _ThreadPoolExecutor(max_workers=2)
 
+def _clear_ryuu_key_dead():
+    try:
+        from sff.core.storage.settings import clear_setting
+        from sff.core.structs import Settings
+        clear_setting(Settings.RYUU_KEY_DEAD)
+    except Exception:
+        logger.debug("could not clear ryuu key-dead flag", exc_info=True)
+
+
 def _bridge_save_ryuu_key(bridge, key):
     """Save Ryuu API key to settings."""
     from sff.core.storage.settings import set_setting as _set
@@ -1428,6 +1452,8 @@ def _bridge_test_ryuu_key(bridge):
 
     def _on_done(result):
         result = result or {"ok": False, "error": "unknown"}
+        if result.get("ok"):
+            _clear_ryuu_key_dead()
         bridge._emit_task_result(
             "test_ryuu_key",
             bool(result.get("ok")),
@@ -1458,6 +1484,8 @@ def _bridge_test_ryuu_api_key(bridge):
             return {"ok": False, "error": str(e)}
     def _on_done(result):
         result = result or {"ok": False, "error": "unknown"}
+        if result.get("ok"):
+            _clear_ryuu_key_dead()
         bridge._emit_task_result("test_ryuu_api_key", bool(result.get("ok")), "",
             **{k: v for k, v in result.items() if k != "ok"}, ok=bool(result.get("ok")))
     bridge._run_async(_do, on_done=_on_done)
@@ -1724,20 +1752,32 @@ def _bridge_linux_setup_now(bridge):
         log_lines: list[str] = []
         try:
             from pathlib import Path as _Path
-            from sff.linux.slssteam import detect_steam_type, install_from_github, setup_via_headcrab
+            from sff.linux.slssteam import (
+                detect_steam_type, setup_via_headcrab,
+                is_steamos, bashrc_has_broken_prompt_guard,
+            )
             from sff.downloads.dotnet_utils import ensure_dotnet_9
+
+            if is_steamos() and bashrc_has_broken_prompt_guard():
+                return (False, "Konsole's prompt looks broken on this Deck "
+                        "(shows `(1)deck@steamdeck` instead of `deck@steamdeck`). "
+                        "Fix that first, then rerun Linux Setup.", {"needs_guide": True})
 
             bridge.download_progress.emit(json.dumps({"status": "Detecting Steam installation...", "progress": 5}))
             if detect_steam_type() == "flatpak":
                 steam_path = _Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / ".steam" / "steam"
             else:
                 steam_path = _Path.home() / ".steam" / "steam"
+            # Headcrab closes Steam itself; do it here too so the user's games
+            # shut down cleanly before anything else touches the client.
+            from sff.linux.steam_process import kill_steam
+            kill_steam(log_lines.append)
             bridge.download_progress.emit(json.dumps({"status": "Running headcrab setup...", "progress": 20}))
             ok = setup_via_headcrab(steam_path, log_lines.append)
             if not ok:
-                bridge.download_progress.emit(json.dumps({"status": "headcrab failed, installing SLSsteam directly...", "progress": 50}))
-                log_lines.append("headcrab failed, falling back to direct SLSsteam install...")
-                install_from_github(steam_path, log_lines.append)
+                logger.warning("linux_setup_now: headcrab install failed")
+                log_lines.append("Headcrab install failed. See the guide for manual steps.")
+                return (False, "\n".join(str(x) for x in log_lines))
             bridge.download_progress.emit(json.dumps({"status": "Migrating existing games...", "progress": 70}))
             # Migrate any existing games from ACCELA or other tools
             try:
@@ -1755,8 +1795,14 @@ def _bridge_linux_setup_now(bridge):
             return (False, str(exc))
 
     def _on_done(result):
-        ok, msg = result if isinstance(result, tuple) else (False, "Linux setup failed")
-        bridge._emit_task_result("linux_setup", ok, msg)
+        if isinstance(result, tuple) and len(result) == 3:
+            ok, msg, extra = result
+        elif isinstance(result, tuple):
+            ok, msg = result
+            extra = {}
+        else:
+            ok, msg, extra = False, "Linux setup failed", {}
+        bridge._emit_task_result("linux_setup", ok, msg, **extra)
 
     bridge._run_async(_do, on_done=_on_done)
 
@@ -1785,6 +1831,55 @@ def _bridge_fix_slssteam_hash(bridge):
         bridge._emit_task_result("fix_slssteam_hash", ok, msg)
 
     bridge._run_async(_do, on_done=_on_done)
+
+def _bridge_patch_gaming_mode(bridge):
+    """Inject SLSsteam LD_AUDIT into /usr/bin/steam-jupiter (SteamOS only)."""
+    def _do():
+        if not sys.platform.startswith("linux"):
+            return (False, "Gaming Mode patch is only available on Linux.")
+        log_lines: list[str] = []
+        try:
+            from sff.linux.slssteam import is_steamos, patch_steam_jupiter
+            if not is_steamos():
+                return (False, "This tool is only for SteamOS / Steam Deck.")
+            ok = patch_steam_jupiter(log_lines.append)
+            return (ok, "\n".join(str(x) for x in log_lines) or ("Gaming Mode patched." if ok else "Patch failed."))
+        except Exception as exc:
+            logger.exception("patch_gaming_mode failed: %s", exc)
+            return (False, str(exc))
+
+    def _on_done(result):
+        ok, msg = result if isinstance(result, tuple) else (False, "Gaming Mode patch failed")
+        bridge._emit_task_result("patch_gaming_mode", ok, msg)
+
+    bridge._run_async(_do, on_done=_on_done)
+
+def _bridge_is_steamos(bridge):
+    try:
+        from sff.linux.slssteam import is_steamos
+        return "true" if is_steamos() else ""
+    except Exception:
+        return ""
+
+def _bridge_steam_is_running(bridge):
+    try:
+        from sff.linux.slssteam import steam_is_running
+        return "true" if steam_is_running() else ""
+    except Exception:
+        return ""
+
+def _bridge_enable_deck_safe_mode(bridge):
+    """Enable SafeMode so SLSsteam disables itself instead of crashing Steam after a client update."""
+    try:
+        from sff.linux.yaml_config import get_user_config_path, update_yaml_boolean_value
+        config_path = get_user_config_path()
+        if not config_path.exists():
+            return ""
+        update_yaml_boolean_value(config_path, "SafeMode", True)
+        return "true"
+    except Exception:
+        logger.exception("Failed to enable SafeMode for Gaming Mode")
+        return ""
 
 def _bridge_get_webui_translations(bridge, lang):
     """Return the webui translation JSON for the given language."""
@@ -1860,6 +1955,13 @@ def _bridge_browse_steam_path(bridge, _unused=""):
         bridge._installed_games_cache = None
     except Exception:
         pass
+    # The startup hook ran against the old folder; re-run so the new
+    # install gets stplug-in/depotcache and the auto-update lock too.
+    # Idempotent and opt-out-aware, so this never fights a user choice.
+    try:
+        bridge._ensure_steam_dirs_and_update_lock()
+    except Exception:
+        logger.debug("steam dirs/helper after path change failed", exc_info=True)
     return str(resolved)
 
 def _bridge_open_file_dialog(bridge):
@@ -2374,6 +2476,41 @@ def _bridge_set_global_avatar(bridge, source_path):
     except Exception as e:
         return str(e)
 
+# Steam Play compat tools/runtimes -- not real games
+_STEAM_TOOL_APPIDS = {
+    1420170,  # Proton (rolling)
+    858280,   # Proton 3.7
+    930400,   # Proton 3.16
+    961940,   # Proton 4.11
+    1054830,  # Proton 4.2
+    1113280,  # Proton 5.13
+    1245040,  # Proton 5.0
+    1420150,  # Proton 6.3
+    1580130,  # Proton 6.3-8
+    1580140,  # Proton 7.0
+    1887720,  # Proton 7.0
+    2230260,  # Proton 8.0
+    2348590,  # Proton 9.0
+    2805730,  # Proton 10.0
+    1826330,  # Proton Experimental
+    228980,   # Steamworks Common Redistributables
+    1070560,  # Steam Linux Runtime (scout)
+    1391110,  # Steam Linux Runtime - Soldier
+    1493710,  # Steam Linux Runtime - Sniper
+    1628350,  # Steam Linux Runtime - Medic (Steam client itself)
+}
+_STEAM_TOOL_NAME_RE = re.compile(
+    r"\bProton\b|Steam Linux Runtime|Steamworks Common Redistributables|SteamVR\b",
+    re.IGNORECASE,
+)
+
+
+def _is_steam_tool_entry(app_id: str, name: str) -> bool:
+    if app_id.isdigit() and int(app_id) in _STEAM_TOOL_APPIDS:
+        return True
+    return bool(_STEAM_TOOL_NAME_RE.search(name or ""))
+
+
 def _bridge__scan_installed_games(bridge):
     """Walk all Steam libraries and return JSON string of installed games.
     Runs on a background thread -- safe to call from _prefetch_installed_games."""
@@ -2414,6 +2551,9 @@ def _bridge__scan_installed_games(bridge):
                         elif '"installdir"' in line:
                             installdir = line.split('"')[-2] if '"' in line else ""
                     if not app_id or app_id in seen:
+                        continue
+                    if _is_steam_tool_entry(app_id, name):
+                        seen.add(app_id)
                         continue
                     if installdir:
                         game_path = steamapps / "common" / installdir
@@ -2577,6 +2717,9 @@ def _bridge_delete_game(bridge, app_id, game_path, mode):
         app_id_int = int(app_id) if str(app_id).isdigit() else None
         if app_id_int is None:
             return (False, "Invalid App ID")
+        # The post-delete library refresh reads get_installed_games, which
+        # serves a 1h cache; without this the removed game stays listed.
+        bridge._installed_games_cache = None
 
         # Lua deletion is the primary remove step in both modes. When
         # LumaCore is loaded, its DirWatch fires on the .lua delete
@@ -2593,21 +2736,35 @@ def _bridge_delete_game(bridge, app_id, game_path, mode):
                 lua_removed = True
             except Exception as e:
                 logger.warning("delete_game: stplug-in Lua removal failed: %s", e)
-            # Also remove from saved_lua/ cache
-            try:
-                saved_path = Path.cwd() / "saved_lua" / f"{app_id_int}.lua"
-                if saved_path.exists():
-                    saved_path.unlink()
-                    logger.info("delete_game: removed saved_lua cache %s", saved_path)
-            except Exception:
-                pass
+            if mode != "full":
+                # Full deletes keep this so the game can be reinstalled later.
+                try:
+                    saved_path = Path.cwd() / "saved_lua" / f"{app_id_int}.lua"
+                    if saved_path.exists():
+                        saved_path.unlink()
+                        logger.info("delete_game: removed saved_lua cache %s", saved_path)
+                except Exception:
+                    pass
 
         if mode != "full":
             if lua_removed:
                 return (True, "Removed from library. If the game still shows in Steam, restart Steam (or run Auto LC Setup if you haven't yet).")
             return (True, "Removed from library")
 
-        # mode='full' also wipes the ACF manifest + the game folder.
+        # Also unpins depots and removes the AppID entry from SLSsteam's config.yaml.
+        try:
+            from sff.lua.manager import parse_lua_contents
+            from sff.linux import yaml_config
+            config_path = yaml_config.get_user_config_path()
+            yaml_config.remove_additional_app(config_path, str(app_id_int))
+            saved_path = Path.cwd() / "saved_lua" / f"{app_id_int}.lua"
+            if saved_path.exists():
+                parsed = parse_lua_contents(saved_path.read_text(encoding="utf-8"), saved_path)
+                for depot in (parsed.depots if parsed else []):
+                    yaml_config.remove_manifest_id(config_path, str(depot.depot_id))
+        except Exception as e:
+            logger.warning("delete_game: config.yaml cleanup failed: %s", e)
+
         files_deleted = False
 
         if bridge._steam_path:
@@ -2638,9 +2795,13 @@ def _bridge_delete_game(bridge, app_id, game_path, mode):
     def _on_done(result):
         if isinstance(result, tuple):
             ok, msg = result
-            bridge._emit_task_result("delete_game", ok, msg, app_id=app_id)
         else:
-            bridge._emit_task_result("delete_game", False, "Delete failed", app_id=app_id)
+            ok, msg = False, "Delete failed"
+        if ok:
+            logger.info("delete_game: app_id=%s mode=%s succeeded: %s", app_id, mode, msg)
+        else:
+            logger.error("delete_game: app_id=%s mode=%s failed: %s", app_id, mode, msg)
+        bridge._emit_task_result("delete_game", ok, msg, app_id=app_id)
 
     bridge._run_async(_do, on_done=_on_done)
 

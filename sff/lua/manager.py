@@ -77,11 +77,21 @@ def parse_lua_contents(contents, path):
     """
     if not (any_addappid := _GENERAL_ADDAPPID_REGEX.search(contents)):
         return None
-    app_id = any_addappid.group(1)
     ids_with_no_key = _DEPOT_NO_KEY_REGEX.findall(contents)
     depot_dec_key = _DEPOT_DEC_KEY_REGEX.findall(contents)
     if not depot_dec_key:
         return None
+    # luas are named <appid>.lua, so a numeric filename beats guessing
+    # from content: a DLC appended to the base game's lua adds a keyless
+    # addappid(DLC) entry, and taking the first keyless id would make
+    # the DLC the "app" (manifests then resolve against the wrong appinfo).
+    stem = path.stem if path is not None else ""
+    if stem.isdigit():
+        app_id = stem
+    elif ids_with_no_key:
+        app_id = ids_with_no_key[0]
+    else:
+        app_id = any_addappid.group(1)
     depot_pairs = [DepotKeyPair(*x) for x in depot_dec_key]
     depot_pairs.extend([DepotKeyPair(x, "") for x in ids_with_no_key])
     manifest_overrides = dict(_SETMANIFESTID_REGEX.findall(contents))

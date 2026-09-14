@@ -77,16 +77,17 @@ from sff.gui.bridges.download_bridge import (
     _bridge_download_game_version_native,
     _bridge_download_older_version_auto,
     _bridge_download_game_with_source,
+    _bridge_fetch_depot_filetree,
     _bridge_import_local_lua,
     _bridge_run_linux_ddmod_fallback,
     _bridge_run_linux_fastest,
     _bridge_run_local_import,
-    _bridge_run_windows_fastest,
     _bridge_show_linux_fastest_workflow_notice,
     _bridge_track_download,
     _bridge_unlock_steam_readonly
 )
 from sff.gui.bridges.game_bridge import (
+    _bridge_create_start_menu_entry,
     _bridge_extract_vdf_keys,
     _bridge_fix_game,
     _bridge_generate_gbe_token,
@@ -110,6 +111,7 @@ from sff.gui.bridges.misc_bridge import (
     _bridge_delete_game,
     _bridge_dlc_check_get_list,
     _bridge_dump_achievement_diagnostic,
+    _bridge_enable_deck_safe_mode,
     _bridge_enqueue_dropped_blobs,
     _bridge_enqueue_dropped_files,
     _bridge_export_settings_file,
@@ -141,6 +143,7 @@ from sff.gui.bridges.misc_bridge import (
     _bridge_import_depot_manifest_html,
     _bridge_import_settings_file,
     _bridge_install_lumacore,
+    _bridge_is_steamos,
     _bridge_launch_game,
     _bridge_let_updates_add_game,
     _bridge_let_updates_apply,
@@ -159,6 +162,7 @@ from sff.gui.bridges.misc_bridge import (
     _bridge_open_lua_file_dialog,
     _bridge_open_manifest_folder_dialog,
     _bridge_open_url,
+    _bridge_patch_gaming_mode,
     _bridge_provider_contribute_preview,
     _bridge_provider_contribute_submit,
     _bridge_provider_reset_submitted,
@@ -176,6 +180,7 @@ from sff.gui.bridges.misc_bridge import (
     _bridge_set_global_avatar,
     _bridge_set_setting,
     _bridge_signal_ready,
+    _bridge_steam_is_running,
     _bridge_steam_updates_get_state,
     _bridge_steam_updates_set_state,
     _bridge_test_ryuu_api_key,
@@ -191,6 +196,9 @@ from sff.gui.bridges.misc_bridge import (
 )
 from sff.gui.bridges.store_bridge import (
     _bridge_connect_store,
+    _bridge_get_cover_urls,
+    _bridge_get_app_depots,
+    _bridge_get_game_platforms,
     _bridge_refresh_store_metadata,
     _bridge_search_games,
     _bridge_search_games_file,
@@ -497,6 +505,35 @@ def _pick_crack_fix(entry):
     return sorted(fixes, key=_rank)[0]
 
 
+# Where to regenerate each provider key.
+_PROVIDER_KEY_SITES = {
+    "Hubcap": "https://hubcapmanifest.com/",
+    "Ryuu": "https://generator.ryuu.lol/api",
+    "DepotBox": "https://depotbox.org",
+}
+
+# Persisted "this provider's key got a definite rejection" flags, written by
+# the startup validator and read by the source pickers. Separate from the
+# user-facing hubcap_disabled toggle: that one is a manual disconnect, these
+# are cleared as soon as a key validates. Settings enum resolved lazily
+# because this module imports it per-function.
+def _provider_key_dead_settings():
+    from sff.core.structs import Settings
+    return {
+        "Hubcap": Settings.HUBCAP_KEY_DEAD,
+        "Ryuu": Settings.RYUU_KEY_DEAD,
+        "DepotBox": Settings.DEPOTBOX_KEY_DEAD,
+    }
+
+
+def _set_provider_key_dead(name, dead):
+    try:
+        from sff.core.storage.settings import set_setting
+        set_setting(_provider_key_dead_settings()[name], bool(dead))
+    except Exception:
+        logger.debug("could not persist %s key-dead flag", name, exc_info=True)
+
+
 class WebBridge(QObject):
     """QObject subclass registered via QWebChannel.
     JS accesses this as ``channel.objects.bridge``.
@@ -505,6 +542,7 @@ class WebBridge(QObject):
     # --- Signals (Python → JS) ---
     search_results = pyqtSignal(str)
     depot_history_results = pyqtSignal(str)
+    depot_filetree_results = pyqtSignal(str)
     download_progress = pyqtSignal(str)
     task_finished = pyqtSignal(str)
     game_branches_ready = pyqtSignal(str)
@@ -512,22 +550,31 @@ class WebBridge(QObject):
     task_progress = pyqtSignal(str)
     log_message = pyqtSignal(str)
     lc_progress = pyqtSignal(str)
+    provider_key_dead = pyqtSignal(list)
 
     def __init__(self, ui, steam_path, parent=None):
         super().__init__(parent)
         self._ui = ui
         self._steam_path = Path(steam_path) if steam_path else None
+        self._ensure_steam_dirs_and_update_lock()
         self._active_library = None
         self._api_key = None
         self._store_client = None
         self._hubcap_unavailable = self._is_hubcap_disabled()
         self._get_store_client()
+        # A dead Hubcap key used to show up only as silent fallbacks (empty
+        # store, download cascade skipping Hubcap). Validate the saved key
+        # once shortly after startup and tell the user what to do about it.
+        QTimer.singleShot(3000, self._check_provider_keys_startup)
+        self.provider_key_dead.connect(self._warn_provider_key_dead)
         self._hubcap_check_timer = QTimer(self)
         self._hubcap_check_timer.setInterval(15_000)
         self._hubcap_check_timer.timeout.connect(self._check_hubcap_key)
         self._hubcap_check_timer.start()
         self._workers = []  # prevent GC of running workers
         self._threads = []  # prevent GC of running QThreads
+        self._pending_deletes = {}  # app_id -> True: wipe files once engine stops
+        self.download_progress.connect(self._record_progress)
         # 6.2.5: per-app update-available state cache. Populated by
         # check_game_update() on success. The badge/popover code
         # reads through get_game_update_state(). Keys are str(app_id).
@@ -597,6 +644,36 @@ class WebBridge(QObject):
         # games.json can involve tens of MB, so it belongs on a worker too.
         self._preload_all_store_data()
 
+    def _ensure_steam_dirs_and_update_lock(self):
+        """Create Steam/config/stplug-in + Steam/depotcache, and make the
+        LetUpdate helper (which locks every game's manifest pins) the default
+        on Windows. The helper is what the 'Auto Update Games' flow installs
+        by hand; without it LumaCore auto-updates pinned games. Skipped when
+        the user removed it on purpose (the flag is set by Remove Helper Lua
+        and cleared by Add Helper Lua), so the default never fights a choice.
+        """
+        steam_path = self._steam_path
+        if not steam_path:
+            return
+        try:
+            (steam_path / "config" / "stplug-in").mkdir(parents=True, exist_ok=True)
+            (steam_path / "depotcache").mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.debug("could not create steam dirs under %s", steam_path, exc_info=True)
+        if sys.platform != "win32":
+            return
+        try:
+            from sff.core.storage.settings import get_setting
+            from sff.core.structs import Settings
+            if get_setting(Settings.LET_UPDATE_HELPER_DISABLED) is True:
+                return
+            from sff.game.update_prompt_override import _override_path, install
+            if not _override_path(steam_path).exists():
+                install(steam_path)
+                logger.debug("LetUpdate helper installed at startup (auto-update locked by default)")
+        except Exception:
+            logger.debug("startup LetUpdate helper ensure failed", exc_info=True)
+
     def _preload_all_store_data(self):
         """Warm store metadata off the GUI thread, once per process window."""
         from PyQt6.QtCore import QTimer as _QTimer
@@ -663,9 +740,31 @@ class WebBridge(QObject):
         self._threads.append(thread)
         thread.start()
 
+    def _record_progress(self, payload):
+        """Mirror the last reported percent into the queue file so a paused
+        or interrupted download restarts at its real progress."""
+        try:
+            data = json.loads(payload)
+            app_id = data.get("app_id")
+            pct = data.get("progress")
+            if app_id and isinstance(pct, (int, float)) and pct >= 0:
+                from sff.game import download_queue as _dq
+                _dq.record_progress(str(app_id), pct)
+        except Exception:
+            pass
+
     def _emit_task_result(self, task_name, success, message="", **extra):
         data = {"task": task_name, "success": success, "message": message}
         data.update(extra)
+        # A download stopped by Pause reports as paused, not failed, so the
+        # UI drops the active row instead of showing a red Failed entry.
+        if task_name in ("download_fastest", "download_ddmod") and extra.get("app_id"):
+            try:
+                from sff.game import download_queue as _dq
+                if _dq.is_paused(str(extra["app_id"])):
+                    data["paused"] = True
+            except Exception:
+                pass
         self.task_finished.emit(json.dumps(data))
         # Download queue bookkeeping: downloads started by the queue
         # advance the FIFO when they finish (or fail).
@@ -673,6 +772,10 @@ class WebBridge(QObject):
             try:
                 from sff.game import download_queue as _dq
                 _dq.mark_finished(str(extra["app_id"]), bool(success), message or "")
+                # Engine has stopped writing now; safe to wipe a cancelled
+                # download's files.
+                if self._pending_deletes.pop(str(extra["app_id"]), None):
+                    self._delete_queue_app_files(str(extra["app_id"]))
                 self._advance_download_queue()
             except Exception:
                 pass
@@ -823,6 +926,163 @@ class WebBridge(QObject):
                 self._store_client = StoreApiClient(self._api_key)
         return self._store_client if not self._hubcap_unavailable else None
 
+    def _check_provider_keys_startup(self):
+        """Validate every saved provider key once, a few seconds after launch.
+
+        One worker does the probes serially so the app never fires three
+        HTTP requests at once and the dialogs can't stack. Only a definite
+        rejection pops the dialog: a dead or absent key, and server or
+        network hiccups, stay silent so the app boots normally and retries
+        on the next launch.
+        """
+        from sff.core.storage.settings import get_setting
+        from sff.core.structs import Settings
+
+        def _get(setting):
+            try:
+                v = get_setting(setting)
+                return v.strip() if isinstance(v, str) and v.strip() else ""
+            except Exception:
+                return ""
+
+        jobs = []
+        if not self._hubcap_unavailable and self._api_key:
+            jobs.append(("Hubcap", self._api_key))
+        ryuu_keys = [k for k in (_get(Settings.RYUU_KEY), _get(Settings.RYUU_API_KEY)) if k]
+        if ryuu_keys:
+            jobs.append(("Ryuu", ryuu_keys))
+        depotbox = _get(Settings.DEPOTBOX_KEY)
+        if depotbox:
+            jobs.append(("DepotBox", depotbox))
+        if not jobs:
+            return
+
+        def _probe_hubcap(key):
+            from sff.network.store_browser import StoreApiClient
+            ok, reason = StoreApiClient.validate_api_key(key)
+            if ok:
+                return "ok"
+            return "rejected" if reason == "invalid" else "unknown"
+
+        def _probe_ryuu(keys):
+            import httpx as _httpx
+
+            def _key_status(key):
+                # Two endpoints, two key types (reseller auth_code param,
+                # premium X-Auth-Key header). Each key gets both tries,
+                # like get_ryuu does at download time. 200 => ok; auth-
+                # flavoured 401/403 on both => dead; anything else (5xx,
+                # 400 appid-not-in-db, network) => unknown, and unknown
+                # must never blame the key.
+                try:
+                    old = _httpx.get("https://generator.ryuu.lol/resellerrequestupdate",
+                        params={"appid": "440", "auth_code": key}, timeout=30,
+                        follow_redirects=True)
+                    if old.status_code == 200:
+                        return "ok"
+                    if not (old.status_code in (401, 403) or "key" in (old.text or "").lower()):
+                        return "unknown"
+                    new = _httpx.get("https://generator.ryuu.lol/requestupdate",
+                        params={"appid": "440"}, headers={"X-Auth-Key": key},
+                        timeout=30, follow_redirects=True)
+                    if new.status_code == 200:
+                        return "ok"
+                    if new.status_code in (401, 403) or "key" in (new.text or "").lower():
+                        return "rejected"
+                    return "unknown"
+                except Exception:
+                    return "unknown"
+
+            statuses = [_key_status(k) for k in keys]
+            if "ok" in statuses:
+                return "ok"
+            if "unknown" in statuses:
+                return "unknown"
+            return "rejected"
+
+        def _probe_depotbox(key):
+            import httpx as _httpx
+            try:
+                r = _httpx.get("https://depotbox.org/api/direct-lua?appid=440",
+                    headers={"X-API-Key": key}, timeout=30, follow_redirects=True)
+            except Exception:
+                return "unknown"
+            if r.status_code == 200 or r.status_code == 404:
+                return "ok"
+            if r.status_code in (401, 403):
+                return "rejected"
+            return "unknown"
+
+        probes = {
+            "Hubcap": _probe_hubcap,
+            "Ryuu": _probe_ryuu,
+            "DepotBox": _probe_depotbox,
+        }
+
+        def _do():
+            dead = []
+            for name, key in jobs:
+                try:
+                    verdict = probes[name](key)
+                except Exception:
+                    verdict = "unknown"
+                logger.debug("startup provider key probe %s: %s", name, verdict)
+                # Only a definite answer moves the flag. A network or
+                # provider outage leaves it as-is, so a hiccup can neither
+                # disable a working key nor re-enable a dead one.
+                if verdict != "unknown":
+                    _set_provider_key_dead(name, verdict == "rejected")
+                if verdict == "rejected":
+                    dead.append(name)
+            return dead
+
+        def _done(dead):
+            if not dead:
+                return
+            # on_done runs on the worker thread; QMessageBox must not. The
+            # signal emits queued to the GUI thread (bridge lives there).
+            self.provider_key_dead.emit(list(dead))
+
+        self._run_async(_do, on_done=_done, on_error=lambda e: None)
+
+    def _warn_provider_key_dead(self, names):
+        """Dialog: 'your <provider> key no longer works' + Open site / Ignore.
+
+        Called on the GUI thread from the startup validator's completion.
+        Deliberately does NOT disable the providers: a user who clicks
+        Ignore should keep the client until the per-query fallbacks kick
+        in on their own.
+        """
+        try:
+            from PyQt6.QtWidgets import QMessageBox
+            from PyQt6.QtGui import QDesktopServices
+            from PyQt6.QtCore import QUrl
+            parent = self.parent()
+            for name in names:
+                label = "Ryuu API Key" if name == "Ryuu" else f"{name} API key"
+                hint = (
+                    "Log in on the Ryuu site first: the key is shown as "
+                    "\"auth_key\" only after signing in. "
+                    if name == "Ryuu" else ""
+                )
+                dlg = QMessageBox(parent.window() if parent is not None else None)
+                dlg.setWindowTitle(f"{name} API key invalid")
+                dlg.setIcon(QMessageBox.Icon.Warning)
+                dlg.setText(
+                    f"Your saved {label} was rejected and no longer "
+                    "works. Downloads using it will fall back to free "
+                    f"sources until you fix it. {hint}Paste a new key in "
+                    "Settings."
+                )
+                btn_site = dlg.addButton(
+                    f"Open {name} site", QMessageBox.ButtonRole.ActionRole)
+                dlg.addButton("Ignore", QMessageBox.ButtonRole.RejectRole)
+                dlg.exec()
+                if dlg.clickedButton() is btn_site:
+                    QDesktopServices.openUrl(QUrl(_PROVIDER_KEY_SITES[name]))
+        except Exception:
+            logger.debug("provider dead-key dialog failed", exc_info=True)
+
     def _check_hubcap_key(self):
         if not self._hubcap_unavailable:
             return
@@ -850,9 +1110,21 @@ class WebBridge(QObject):
     @pyqtSlot(str, int, int, str, str, str)
     def search_games(self, query, offset, per_page, sort_by='updated', tag='', request_id=''):
         return _bridge_search_games(self, query, offset, per_page, sort_by, tag, request_id)
+    @pyqtSlot(str, result=str)
+    def get_game_platforms(self, app_id):
+        return _bridge_get_game_platforms(self, app_id)
+    @pyqtSlot(str, result=str)
+    def get_app_depots(self, app_id):
+        return _bridge_get_app_depots(self, app_id)
+    @pyqtSlot(str, result=str)
+    def get_cover_urls(self, app_ids_json):
+        return _bridge_get_cover_urls(self, app_ids_json)
     @pyqtSlot(str, bool)
     def fetch_depot_history(self, app_id, force_refresh):
         return _bridge_fetch_depot_history(self, app_id, force_refresh)
+    @pyqtSlot(str, str, str)
+    def fetch_depot_filetree(self, app_id, depot_id, lua_path):
+        return _bridge_fetch_depot_filetree(self, app_id, depot_id, lua_path)
     @pyqtSlot(str)
     def download_game_fastest(self, app_id):
         return _bridge_download_game_fastest(self, app_id)
@@ -979,170 +1251,6 @@ class WebBridge(QObject):
                 "app_id": app_id, "status": f"Error: {exc}", "progress": 0
             }))
             return False
-
-    def _run_windows_fastest(self, app_id, source='', request_update=False, branch='', file_type=''):
-        """Prompt-free 11-step pipeline for Windows."""
-        try:
-            from sff.lua.choices import download_lua_direct
-            from sff.lua.manager import parse_lua_contents
-            from sff.lua.writer import ACFWriter, ConfigVDFWriter
-            from sff.steam_tools_compat import install_lua_to_steam
-            from sff.core.storage.vdf import ensure_library_has_app
-            from sff.registry_access import set_stats_and_achievements
-            from sff.core.structs import LuaEndpoint
-
-            steam_path = self._steam_path
-            lib_path = Path(self._active_library) if self._active_library else steam_path
-
-            # Step 1: download lua
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Downloading Lua", "progress": 10
-            }))
-            if source == "hubcap":
-                selected_source = LuaEndpoint.HUBCAP
-            elif source == "oureveryday":
-                selected_source = LuaEndpoint.OUREVERYDAY
-            elif source == "ryuu":
-                selected_source = LuaEndpoint.RYUU
-            elif source == "depotbox":
-                selected_source = LuaEndpoint.DEPOTBOX
-            else:
-                selected_source = LuaEndpoint.HUBCAP if self._api_key else LuaEndpoint.OUREVERYDAY
-            # Download lua into the per-user backup folder, NOT into
-            # <steam>/config/. install_lua_to_steam then copies it into
-            # <steam>/config/stplug-in/. Writing to <steam>/config/ directly
-            # left a stray <steam>/config/<app_id>.lua next to stplug-in/
-            # that the Remove from Library helper never cleans up.
-            saved_lua_root = Path.cwd() / "saved_lua"
-            saved_lua_root.mkdir(exist_ok=True)
-            lua_path = download_lua_direct(
-                dest=saved_lua_root,
-                app_id=app_id,
-                source=selected_source,
-                steam_path=steam_path,
-                request_update=request_update,
-            )
-            if not lua_path:
-                # Surface a clear failure to the UI so the bar doesnt sit at
-                # 10% forever. download_lua_direct returns None on timeout
-                # against the Steam CM (30s ceiling) or any other source
-                # error. The user can switch source and retry.
-                self.download_progress.emit(json.dumps({
-                    "task": "download_fastest",
-                    "app_id": app_id,
-                    "status": (
-                        "Lua download failed. Steam CM may be down or the "
-                        "selected source returned nothing. Try a different "
-                        "provider (Hubcap / oureveryday) and retry."
-                    ),
-                    "progress": 0,
-                }))
-                return False
-
-            saved_lua = saved_lua_root
-            backup_target = saved_lua / f"{app_id}.lua"
-            try:
-                if lua_path != backup_target:
-                    shutil.copyfile(lua_path, backup_target)
-            except Exception:
-                pass
-
-            # Step 2: parse lua
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Parsing Lua", "progress": 20
-            }))
-            lua_contents = lua_path.read_text(encoding="utf-8", errors="replace")
-            parsed = parse_lua_contents(lua_contents, lua_path)
-            if not parsed:
-                return False
-            _auto_update_was_registered = self._auto_update_was_registered(app_id)
-
-            # Step 4: register app ID for injection
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Registering app ID", "progress": 40
-            }))
-            if hasattr(self._ui, 'app_list_man') and self._ui.app_list_man:
-                try:
-                    self._ui.app_list_man.add_ids(parsed)
-                except Exception as e:
-                    logger.warning("add_ids failed: %s", e)
-
-            # Step 5: write decryption keys
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Writing decryption keys", "progress": 50
-            }))
-            config_writer = ConfigVDFWriter(steam_path)
-            try:
-                config_writer.add_decryption_keys_to_config(parsed)
-            except Exception as e:
-                logger.warning("add_decryption_keys failed: %s", e)
-
-            # Step 6: backup & install lua to Steam plugin dir
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Installing Lua to Steam", "progress": 60
-            }))
-            try:
-                install_lua_to_steam(steam_path, app_id, lua_path)
-                self._apply_auto_update_default(app_id, _auto_update_was_registered)
-            except Exception as e:
-                logger.warning("install_lua_to_steam failed: %s", e)
-
-            # Step 7: write ACF + patch workshop ACF
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Writing ACF files", "progress": 70
-            }))
-            acf_writer = ACFWriter(lib_path)
-            try:
-                acf_writer.write_acf(parsed)
-            except Exception as e:
-                logger.warning("write_acf failed: %s", e)
-            try:
-                if hasattr(acf_writer, 'patch_workshop_acf'):
-                    acf_writer.patch_workshop_acf(parsed)
-            except Exception as e:
-                logger.warning("patch_workshop_acf failed: %s", e)
-
-            # Step 8: register in libraryfolders.vdf
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Registering in library", "progress": 80
-            }))
-            try:
-                ensure_library_has_app(steam_path, lib_path, app_id)
-            except Exception as e:
-                logger.warning("ensure_library_has_app failed: %s", e)
-
-            # Step 9: skip manifest download — Lua + depotcache already seeded.
-            # ManifestDownloader would trigger a 20-45s steam_client login that
-            # freezes the UI. The acf_writer + ensure_library_has_app above
-            # already registered everything Steam needs.
-
-            # Step 10: track in download manager
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Updating download tracker", "progress": 95
-            }))
-            if hasattr(self._ui, 'download_manager') and self._ui.download_manager:
-                try:
-                    dl_id = self._ui.download_manager.track_external(
-                        app_id=app_id,
-                        game_name=parsed.name if hasattr(parsed, 'name') else f"App {app_id}",
-                    )
-                    self._ui.download_manager.complete_external(dl_id, success=True)
-                except Exception as e:
-                    logger.warning("download tracking failed: %s", e)
-
-            # Step 11: done
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": "Complete", "progress": 100
-            }))
-            return True
-
-        except Exception as e:
-            logger.exception("Windows fastest download failed: %s", e)
-            self.download_progress.emit(json.dumps({
-                "app_id": app_id, "status": f"Error: {e}", "progress": 0
-            }))
-            return False
-
     def _run_linux_fastest(self, app_id):
         """Wraps process_from_store; distinguishes real, partial, and no-sls runs."""
         # Refuse to run when SLSSteam is not initialized; the old code returned
@@ -1190,7 +1298,7 @@ class WebBridge(QObject):
             if result is MainReturnCode.LOOP_NO_PROMPT:
                 self.download_progress.emit(json.dumps({
                     "app_id": app_id,
-                    "status": "ACF written, starting DDMod download...",
+                    "status": "ACF written, starting native download...",
                     "progress": 50,
                 }))
                 return self._run_linux_ddmod_fallback(app_id, manifest_override, lib_override)
@@ -1268,12 +1376,12 @@ class WebBridge(QObject):
     @pyqtSlot(str, str)
     def download_dlc_oureveryday(self, dlc_appid, parent_appid):
         return _bridge_download_dlc_oureveryday(self, dlc_appid, parent_appid)
-    @pyqtSlot(str, str, str)
-    def download_game_version(self, app_id, manifest_override_json, source='oureveryday'):
-        return _bridge_download_game_version(self, app_id, manifest_override_json, source)
-    @pyqtSlot(str, str, str)
-    def download_game_version_native(self, app_id, manifest_override_json, source='oureveryday'):
-        return _bridge_download_game_version_native(self, app_id, manifest_override_json, source)
+    @pyqtSlot(str, str, str, str)
+    def download_game_version(self, app_id, manifest_override_json, source='freelua', build_id=''):
+        return _bridge_download_game_version(self, app_id, manifest_override_json, source, build_id)
+    @pyqtSlot(str, str, str, str)
+    def download_game_version_native(self, app_id, manifest_override_json, source='freelua', build_id=''):
+        return _bridge_download_game_version_native(self, app_id, manifest_override_json, source, build_id)
     @pyqtSlot(str, str)
     def download_older_version_auto(self, app_id, build_id):
         return _bridge_download_older_version_auto(self, app_id, build_id)
@@ -1283,6 +1391,9 @@ class WebBridge(QObject):
     @pyqtSlot(str, str)
     def run_game_action(self, app_id, action):
         return _bridge_run_game_action(self, app_id, action)
+    @pyqtSlot(str, str)
+    def create_start_menu_entry(self, app_id, game_name):
+        return _bridge_create_start_menu_entry(self, app_id, game_name)
     def _resolve_acf(self, app_id):
         """Find ACFInfo for a given app_id by scanning Steam libraries.
 
@@ -1748,7 +1859,8 @@ class WebBridge(QObject):
             concurrency = int(snap["concurrency"])
             items = snap["items"]
             active = [i for i in items if i["state"] == _dq.STATE_DOWNLOADING]
-            queued = [i for i in items if i["state"] == _dq.STATE_QUEUED]
+            queued = [i for i in items
+                      if i["state"] == _dq.STATE_QUEUED and not i.get("paused")]
             free = concurrency - len(active)
             for item in queued[:free]:
                 if not _dq.mark_started(item["id"]):
@@ -1757,7 +1869,7 @@ class WebBridge(QObject):
                 _bridge_download_game_with_source(
                     self,
                     item["app_id"],
-                    item["source"] or "oureveryday",
+                    item["source"] or "freelua",
                     "0", "", "", "", "",
                 )
         except Exception as e:
@@ -1783,7 +1895,7 @@ class WebBridge(QObject):
                 app_id = str(entry.get("app_id", "") or "").strip()
                 if not app_id.isdigit():
                     continue
-                if _dq.enqueue(app_id, entry.get("name", ""), source or "oureveryday"):
+                if _dq.enqueue(app_id, entry.get("name", ""), source or "freelua"):
                     added += 1
             self._advance_download_queue()
             self._emit_task_result(
@@ -1825,6 +1937,82 @@ class WebBridge(QObject):
             _dq.remove_item(item_id)
         finally:
             self._emit_download_queue_state()
+
+    @pyqtSlot(str, bool)
+    def download_cancel_active(self, app_id, delete_files):
+        """Cancel a running download that isn't in the queue (started
+        directly from the Store tab). The engines poll is_cancelled(app_id)."""
+        from sff.game import download_queue as _dq
+        _dq.request_cancel(app_id)
+        if delete_files:
+            self._pending_deletes[str(app_id)] = True
+
+    @pyqtSlot(str, bool)
+    def download_queue_cancel(self, item_id, delete_files):
+        """Cancel a queue item. delete_files=True also wipes the game folder
+        once the engine has stopped writing (deferred to task_finished)."""
+        try:
+            from sff.game import download_queue as _dq
+            item = _dq.cancel_item(item_id)
+            if item and delete_files:
+                if item.get("state") == _dq.STATE_DOWNLOADING:
+                    self._pending_deletes[str(item["app_id"])] = True
+                else:
+                    # Queued item: engine never touched it, delete now.
+                    self._delete_queue_app_files(str(item["app_id"]))
+        finally:
+            self._emit_download_queue_state()
+
+    @pyqtSlot(str)
+    def download_queue_pause_item(self, item_id):
+        try:
+            from sff.game import download_queue as _dq
+            _dq.pause_item(item_id)
+        finally:
+            self._emit_download_queue_state()
+
+    @pyqtSlot(str)
+    def download_queue_resume_item(self, item_id):
+        try:
+            from sff.game import download_queue as _dq
+            _dq.resume_item(item_id)
+        finally:
+            self._advance_download_queue()
+
+    @pyqtSlot(str, str, str)
+    def download_pause_active(self, app_id, name, source):
+        """Pause a running download that isn't in the queue (started
+        directly from the Store tab). Saves it into the persistent queue
+        as paused so a restart picks it back up on Resume."""
+        try:
+            from sff.game import download_queue as _dq
+            _dq.pause_by_app_id(app_id, name, source or "freelua")
+        finally:
+            self._emit_download_queue_state()
+
+    def _delete_queue_app_files(self, app_id):
+        """Full removal of a cancelled queue download: Lua + ACF + folder.
+        Resolves the game folder from the ACF first (delete_game needs the
+        path to rmtree it)."""
+        try:
+            from pathlib import Path as _P
+            from sff.core.storage.vdf import get_steam_libs
+            game_path = ""
+            if self._steam_path:
+                for lib in get_steam_libs(self._steam_path):
+                    acf = lib / "steamapps" / f"appmanifest_{app_id}.acf"
+                    if not acf.exists():
+                        continue
+                    for line in acf.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if '"installdir"' in line:
+                            installdir = line.split('"')[-2]
+                            game_path = str(lib / "steamapps" / "common" / installdir)
+                            break
+                    break
+            from sff.gui.bridges.misc_bridge import _bridge_delete_game
+            _bridge_delete_game(self, app_id, game_path, "full")
+        except Exception as e:
+            logger.warning("queue cancel delete failed for %s: %s", app_id, e)
 
     @pyqtSlot(str)
     def download_queue_retry(self, item_id):
@@ -1904,6 +2092,10 @@ class WebBridge(QObject):
             from sff.core.storage.vdf import get_steam_libs, vdf_load
             steam_path = self._steam_path
             libs = get_steam_libs(steam_path) if steam_path else []
+            # Mirror _find_app_manifest_acf: the main steamapps dir isn't
+            # always listed in libraryfolders.vdf.
+            if steam_path and _Path(steam_path) not in libs:
+                libs = list(libs) + [_Path(steam_path)]
             for lib in libs:
                 acf = lib / "steamapps" / f"appmanifest_{app_id}.acf"
                 if not acf.is_file():
@@ -2109,6 +2301,18 @@ class WebBridge(QObject):
     @pyqtSlot()
     def fix_slssteam_hash(self):
         return _bridge_fix_slssteam_hash(self)
+    @pyqtSlot()
+    def patch_gaming_mode(self):
+        return _bridge_patch_gaming_mode(self)
+    @pyqtSlot(result=str)
+    def is_steamos(self):
+        return _bridge_is_steamos(self)
+    @pyqtSlot(result=str)
+    def steam_is_running(self):
+        return _bridge_steam_is_running(self)
+    @pyqtSlot(result=str)
+    def enable_deck_safe_mode(self):
+        return _bridge_enable_deck_safe_mode(self)
     @pyqtSlot(str, result=str)
     def get_webui_translations(self, lang):
         return _bridge_get_webui_translations(self, lang)
@@ -2248,8 +2452,10 @@ class WebBridge(QObject):
         return _bridge_get_recent_lua_files(self)
     @pyqtSlot(str, str, str, str, str)
     @pyqtSlot(str, str, str, str, str, str, str)
-    def download_game_ddmod(self, app_id, source, lua_path, manifest_folder='', target_os='', branch='', file_type=''):
-        return _bridge_download_game_ddmod(self, app_id, source, lua_path, manifest_folder, target_os, branch, file_type)
+    @pyqtSlot(str, str, str, str, str, str, str, str)
+    @pyqtSlot(str, str, str, str, str, str, str, str, str)
+    def download_game_ddmod(self, app_id, source, lua_path, manifest_folder='', target_os='', branch='', file_type='', custom_depots='', file_filters=''):
+        return _bridge_download_game_ddmod(self, app_id, source, lua_path, manifest_folder, target_os, branch, file_type, custom_depots, file_filters)
     @pyqtSlot(str, str, str)
     def import_local_lua(self, app_id, lua_path, manifest_folder=''):
         return _bridge_import_local_lua(self, app_id, lua_path, manifest_folder)

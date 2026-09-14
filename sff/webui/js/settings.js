@@ -546,7 +546,7 @@ window.Settings = (function() {
         if (githubLink) {
             githubLink.addEventListener('click', function(e) {
                 e.preventDefault();
-                Bridge.call('open_url', 'https://github.com/Midrags/SFF');
+                Bridge.call('open_url', 'https://github.com/drappula/SFF');
             });
         }
 
@@ -626,6 +626,7 @@ window.Settings = (function() {
         var numbers = {
             'setting-download-concurrency': 'download_concurrency',
             'setting-depot-download-timeout': 'depot_download_timeout',
+            'setting-download-speed-limit': 'download_speed_limit_mb',
             'setting-parallel-workers': 'parallel_downloads',
             'setting-backup-retention': 'backup_retention',
             'setting-live-log-lines': 'live_log_max_lines',
@@ -870,6 +871,7 @@ window.Settings = (function() {
                 // Number inputs
                 _setInputVal('setting-download-concurrency', settings.download_concurrency || '32');
                 _setInputVal('setting-depot-download-timeout', settings.depot_download_timeout || '0');
+                _setInputVal('setting-download-speed-limit', settings.download_speed_limit_mb || '0');
                 _setInputVal('setting-parallel-workers', settings.parallel_downloads || '5');
                 _setInputVal('setting-queue-concurrency', settings.download_queue_concurrency || '3');
                 _setInputVal('setting-backup-retention', settings.backup_retention || '4');
@@ -975,7 +977,10 @@ window.Settings = (function() {
                 savedBadge = document.createElement('span');
                 savedBadge.id = id + '-saved';
                 savedBadge.textContent = '✓ Saved';
-                savedBadge.style.cssText = 'position:absolute;right:8px;top:50%;transform:translateY(-50%);color:#4caf50;font-size:11px;font-weight:600;pointer-events:none;';
+                // Anchor over the input only; the flex row also holds the
+                // Save/Test buttons, and right:8px used to land on them.
+                var r = el.parentElement.clientWidth - (el.offsetLeft + el.offsetWidth);
+                savedBadge.style.cssText = 'position:absolute;right:' + r + 'px;top:50%;transform:translateY(-50%);color:#4caf50;font-size:11px;font-weight:600;pointer-events:none;';
                 el.parentElement.appendChild(savedBadge);
             }
         } else if (val) {

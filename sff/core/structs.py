@@ -109,7 +109,7 @@ class InjectionProfileChoice(Enum):
 
 
 class LuaEndpoint(Enum):
-    OUREVERYDAY = "oureveryday (quick but could be limited)"
+    FREELUA = "Free Providers"
     HUBCAP = "Hubcap Manifest (more stuff, needs API key, has a daily limit)"
     RYUU = "Ryuu Generator (needs API key)"
     DEPOTBOX = "DepotBox (needs API key, rate-limited)"
@@ -119,6 +119,7 @@ class MainReturnCode(Enum):
     LOOP = auto()
     LOOP_NO_PROMPT = auto()
     EXIT = auto()
+    DOWNLOAD_FAILED = auto()
 
 
 class SettingCustomTypes(Enum):
@@ -185,10 +186,13 @@ class Settings(Enum):
     ADVANCED_MODE = SettingItem("advanced_mode", "Advanced Mode", False, bool)
     HUBCAP_KEY = SettingItem("morrenus_key", "Hubcap API Key", True, str)
     HUBCAP_DISABLED = SettingItem("hubcap_disabled", "Hubcap Store Disabled", False, bool)
+    HUBCAP_KEY_DEAD = SettingItem("hubcap_key_dead", "Hubcap Key Rejected", False, bool)
     RYUU_KEY = SettingItem("ryuu_key", "Ryuu Reseller Key", True, str)
-    RYUU_API_KEY = SettingItem("ryuu_api_key", "Ryuu API Key (premium)", True, str)
+    RYUU_API_KEY = SettingItem("ryuu_api_key", "Ryuu API Key", True, str)
+    RYUU_KEY_DEAD = SettingItem("ryuu_key_dead", "Ryuu Key Rejected", False, bool)
     DEPOTBOX_KEY = SettingItem("depotbox_key", "DepotBox API Key", True, str)
     DEPOTBOX_RATE_LIMIT = SettingItem("depotbox_rate_limit", "DepotBox Rate Limit (requests per minute)", False, str)
+    DEPOTBOX_KEY_DEAD = SettingItem("depotbox_key_dead", "DepotBox Key Rejected", False, bool)
     LUA_FOLDER_MIGRATION_KNOWN = SettingItem(
         "lua_folder_migration_known",
         "Lua folder migration — handled file names (JSON list)",
@@ -222,6 +226,7 @@ class Settings(Enum):
     PARALLEL_DOWNLOADS = SettingItem("parallel_downloads", "Parallel Download Workers", False, str)
     DOWNLOAD_CONCURRENCY = SettingItem("download_concurrency", "Max concurrent chunk downloads (8-64)", False, str)
     DEPOT_DOWNLOAD_TIMEOUT = SettingItem("depot_download_timeout", "DDMod depot timeout in minutes (0 = no limit)", False, str)
+    DOWNLOAD_SPEED_LIMIT_MB = SettingItem("download_speed_limit_mb", "Download speed limit in MB/s (0 = no limit)", False, str)
     BACKUP_RETENTION = SettingItem("backup_retention", "Backup Retention Count", False, str)
     ENABLE_NOTIFICATIONS = SettingItem("enable_notifications", "Enable Desktop Notifications", False, bool)
     USE_PARALLEL_DOWNLOADS = SettingItem("use_parallel_downloads", "Use Parallel Downloads", False, bool)
@@ -356,6 +361,12 @@ class Settings(Enum):
     AUTO_ENABLE_UPDATES_NEW_GAMES = SettingItem(
         "auto_enable_updates_new_games",
         "Auto-enable Steam update prompts for newly added games",
+        False,
+        bool,
+    )
+    LET_UPDATE_HELPER_DISABLED = SettingItem(
+        "let_update_helper_disabled",
+        "LetUpdate helper Lua removed by user (do not re-add at startup)",
         False,
         bool,
     )

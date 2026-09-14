@@ -4,11 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SteaMidra</title>
-    <link rel="stylesheet" href="css/main.css">
-    <link rel="stylesheet" href="css/themes.css">
-    <link rel="stylesheet" href="css/cards.css">
-    <link rel="stylesheet" href="css/animations.css">
-    <link rel="stylesheet" href="css/premium.css">
+    <link rel="stylesheet" href="css/main.css?v=668d">
+    <link rel="stylesheet" href="css/themes.css?v=668d">
+    <link rel="stylesheet" href="css/cards.css?v=668d">
+    <link rel="stylesheet" href="css/animations.css?v=668d">
+    <link rel="stylesheet" href="css/premium.css?v=668d">
     <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 </head>
 <body>
@@ -452,11 +452,15 @@ start YourGame-Shipping.exe</pre>
                         <svg class="action-icon" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
                         <span class="action-title">Remove from Library</span>
                     </button>
+                    <button class="action-card compact" data-action="start_menu" data-tooltip="Add a Start Menu / app menu entry that launches the selected game through Steam">
+                        <svg class="action-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                        <span class="action-title">Start Menu Entry</span>
+                    </button>
                     <button class="action-card compact platform-win" data-action="context_menu" data-tooltip="Install or remove the SteaMidra context menu in Windows Explorer">
                         <svg class="action-icon" viewBox="0 0 24 24"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>
                         <span class="action-title">Context Menu</span>
                     </button>
-                    <button class="action-card compact platform-win" data-action="steam_updates" id="action-steam-updates" data-tooltip="Block or unblock Steam client auto-updates by writing BootStrapperInhibitAll to steam.cfg in the Steam directory">
+                    <button class="action-card compact" data-action="steam_updates" id="action-steam-updates" data-tooltip="Block or unblock Steam client auto-updates by writing BootStrapperInhibitAll to steam.cfg in the Steam directory">
                         <svg class="action-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
                         <span class="action-title">Steam Updates</span>
                         <span class="action-desc">Block / unblock auto-updates</span>
@@ -500,6 +504,7 @@ start YourGame-Shipping.exe</pre>
                 </div>
                 <div class="store-options">
                     <select id="store-sort" style="display:none" data-tooltip="Sort results by criteria">
+                        <option value="popular">Popular</option>
                         <option value="updated">Recently Updated</option>
                         <option value="newest">Newest</option>
                         <option value="oldest">Oldest</option>
@@ -531,7 +536,7 @@ start YourGame-Shipping.exe</pre>
                 <span id="store-select-count">0 selected</span>
                 <span style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;font-size:12px;">
                     <span style="opacity:0.7;">Provider:</span>
-                    <label style="font-size:12px;"><input type="radio" name="store-select-source" value="oureveryday" checked> MidraEveryDay</label>
+                    <label style="font-size:12px;"><input type="radio" name="store-select-source" value="freelua" checked> Free Providers</label>
                     <label style="font-size:12px;"><input type="radio" name="store-select-source" value="hubcap"> Hubcap</label>
                     <label style="font-size:12px;"><input type="radio" name="store-select-source" value="ryuu"> Ryuu</label>
                     <label style="font-size:12px;"><input type="radio" name="store-select-source" value="depotbox"> DepotBox</label>
@@ -571,14 +576,7 @@ start YourGame-Shipping.exe</pre>
                 <span id="page-info" class="page-info">Page 1 of 1</span>
                 <button id="page-next" class="btn" data-tooltip="Next page">Next →</button>
             </div>
-            <div id="store-loading" class="loading-skeleton hidden">
-                <div class="skeleton-card"></div>
-                <div class="skeleton-card"></div>
-                <div class="skeleton-card"></div>
-                <div class="skeleton-card"></div>
-                <div class="skeleton-card"></div>
-                <div class="skeleton-card"></div>
-            </div>
+            <div id="store-loading" class="loading-skeleton hidden"></div>
         </section>
 
         <!-- Page: Library -->
@@ -1199,9 +1197,9 @@ start YourGame-Shipping.exe</pre>
                     </div>
                 </div>
                 <div class="input-group">
-                    <label>Ryuu API Key (premium):</label>
+                    <label>Ryuu API Key:</label>
                     <div class="input-with-btn">
-                        <input type="password" id="setting-ryuu-api-key" placeholder="Enter premium API key" data-tooltip="Ryuu premium API key for branch requests, direct downloads, and game requests via X-Auth-Key">
+                        <input type="password" id="setting-ryuu-api-key" placeholder="Enter premium API key" data-tooltip="Ryuu premium API key for branch requests, direct downloads, and game requests via X-Auth-Key. Log in at generator.ryuu.lol/api first; the key appears as &quot;auth_key&quot; only after signing in.">
                         <button id="setting-ryuu-api-save" class="btn btn-primary">Save</button>
                         <button id="setting-ryuu-api-test" class="btn" data-tooltip="Verify the saved Ryuu premium API key with appid=440">Test Key</button>
                     </div>
@@ -1291,12 +1289,16 @@ start YourGame-Shipping.exe</pre>
             <div class="settings-section">
                 <h2 class="section-title">Download Settings</h2>
                 <div class="input-group">
-                    <label>Chunk Download Concurrency:</label>
+                    <label>Chunk Download Concurrency (min: 8 - max: 64):</label>
                     <input type="number" id="setting-download-concurrency" value="32" min="8" max="64" data-tooltip="Max simultaneous chunk downloads. Higher = faster downloads on fast connections. 32 is the default.">
                 </div>
                 <div class="input-group">
                     <label>DDMod Depot Timeout (minutes, 0 = no limit):</label>
                     <input type="number" id="setting-depot-download-timeout" value="0" min="0" max="1440" data-tooltip="Max time per depot before killing the process. 0 means no timeout. Set higher for large games on slow connections.">
+                </div>
+                <div class="input-group">
+                    <label>Download Speed Limit (MB/s, 0 = no limit):</label>
+                    <input type="number" id="setting-download-speed-limit" value="0" min="0" step="0.5" data-tooltip="Caps the built-in downloader's speed across all chunks and parallel depots. 0 means no limit. Does not affect Steam or DepotDownloaderMod.">
                 </div>
                 <div class="input-group">
                     <label>Parallel Download Workers:</label>
@@ -1464,7 +1466,7 @@ start YourGame-Shipping.exe</pre>
                     <a href="#" id="about-github">GitHub</a>
                 </p>
                 <p style="font-size:12px;opacity:0.85;margin-top:6px;line-height:1.6;">
-                    Download providers: MidraEveryDay, Hubcap, Ryuu, DepotBox<br>
+                    Download providers: Free Providers, Hubcap, Ryuu, DepotBox<br>
                     Community servers (API keys):
                     <a href="#" id="about-link-hubcap">Hubcap</a> ·
                     <a href="#" id="about-link-depotbox">DepotBox</a> ·
@@ -1504,10 +1506,12 @@ start YourGame-Shipping.exe</pre>
                 <div style="background:var(--card-bg);border:1px solid #ffb84d;border-radius:10px;padding:16px 20px;line-height:1.6;font-size:13px;">
                     <p style="margin-top:0;color:#ffb84d;font-weight:700;">IMPORTANT: Follow these steps before running Linux Setup.</p>
                     <ol style="padding-left:18px;">
-                        <li style="margin-bottom:8px;">Open Konsole and set a sudo password: <code>passwd</code></li>
-                        <li style="margin-bottom:8px;">Disable the read-only filesystem: <code>sudo steamos-readonly disable</code></li>
+                        <li style="margin-bottom:8px;"><strong>If Konsole prompt looks broken</strong> <code style="background:rgba(0,0,0,0.25);padding:2px 6px;border-radius:3px;">(1)deck@steamdeck</code> instead of <code style="background:rgba(0,0,0,0.25);padding:2px 6px;border-radius:3px;">deck@steamdeck</code><br>Run <code style="background:rgba(0,0,0,0.25);padding:2px 6px;border-radius:3px;">kate ~/.bashrc</code> and replace this line:<pre style="background:rgba(0,0,0,0.25);padding:10px;border-radius:4px;line-height:1.5;margin:6px 0;">[[ $- != *i* ]] && return</pre>with this:<pre style="background:rgba(0,0,0,0.25);padding:10px;border-radius:4px;line-height:1.5;margin:6px 0;">if [[ $- != *i* ]]; then
+    return
+fi</pre>Save the file, then reopen Konsole.</li>
+                        <li style="margin-bottom:8px;">Set your account password (used by sudo): <code style="background:#4caf50;color:#fff;padding:2px 6px;border-radius:3px;">passwd</code></li>
+                        <li style="margin-bottom:8px;">Disable the read-only filesystem: <code style="background:#4caf50;color:#fff;padding:2px 6px;border-radius:3px;">sudo steamos-readonly disable</code></li>
                         <li style="margin-bottom:8px;">Run SteaMidra's <strong>Linux Setup</strong> to install SLSsteam</li>
-                        <li style="margin-bottom:8px;"><strong>Enable SafeMode:</strong> Open <code>~/.config/SLSsteam/config.yaml</code> and change:<br><code style="background:var(--btn-bg);padding:2px 6px;border-radius:3px;">SafeMode: no</code> → <code style="background:#4caf50;color:#fff;padding:2px 6px;border-radius:3px;">SafeMode: yes</code><br>This prevents SLSsteam from crashing your Deck into a boot loop when Steam updates.</li>
                     </ol>
                 </div>
             </div>
@@ -1522,7 +1526,9 @@ start YourGame-Shipping.exe</pre>
                         <li style="margin-bottom:8px;">Find the line starting with <code>exec</code> near the bottom. <strong>Before</strong> that line, insert:<br><code style="background:var(--btn-bg);padding:4px 8px;border-radius:3px;display:inline-block;margin:4px 0;">export LD_AUDIT="/home/deck/.local/share/SLSsteam/library-inject.so:/home/deck/.local/share/SLSsteam/SLSsteam.so"</code></li>
                         <li style="margin-bottom:8px;"><strong>Save and close.</strong></li>
                         <li style="margin-bottom:8px;"><strong>Test in Desktop Mode first:</strong> launch Steam normally. If it opens and SLSsteam loads (you'll see a notification), Gaming Mode should work.</li>
+                        <li style="margin-bottom:8px;"><strong>Enable SafeMode:</strong> in SLSsteam's <code>config.yaml</code>, set <code style="background:#4caf50;color:#fff;padding:2px 6px;border-radius:3px;">SafeMode: yes</code>. This makes SLSsteam disable itself instead of crashing Steam when a client update changes <code>steamclient.so</code>.</li>
                         <li style="margin-bottom:8px;"><strong>Your backup is at:</strong> <code>/usr/bin/steam-jupiter.bak</code></li>
+                        <li style="margin-bottom:8px;background:#ffc107;color:#1a1a1a;padding:4px 8px;border-radius:3px;display:inline-block;">The <em>Patch Gaming Mode</em> button below does this for you automatically</li>
                     </ol>
                 </div>
             </div>
@@ -1537,6 +1543,10 @@ start YourGame-Shipping.exe</pre>
                     <button class="action-card compact" data-action="fix_slssteam_hash" data-tooltip="Fix SLSsteam hash mismatch after Steam client update">
                         <svg class="action-icon" viewBox="0 0 24 24"><path d="M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z"/><path d="M9 12l2 2 4-4"/></svg>
                         <span class="action-title">Fix Hash Issue</span>
+                    </button>
+                    <button class="action-card compact" id="gaming-mode-patch-btn" data-action="patch_gaming_mode" style="display:none;" data-tooltip="SteamOS only: inject SLSsteam into /usr/bin/steam-jupiter so games show Play (not Purchase) in Gaming Mode. Re-run after SteamOS updates.">
+                        <svg class="action-icon" viewBox="0 0 24 24"><path d="M6 12h4"/><path d="M8 10v4"/><circle cx="15" cy="11" r="1"/><circle cx="17.5" cy="13.5" r="1"/><path d="M17.6 6H6.4a4.4 4.4 0 00-4.4 4.4v3.2a4.4 4.4 0 008 2.5l.6-.9h7.6l.6.9a4.4 4.4 0 008-2.5v-3.2A4.4 4.4 0 0017.6 6z"/></svg>
+                        <span class="action-title">Patch Gaming Mode</span>
                     </button>
                     <button class="action-card compact" data-action="applist_menu" data-tooltip="Manage SLSsteam AdditionalApps injection IDs">
                         <svg class="action-icon" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
@@ -1579,7 +1589,7 @@ start YourGame-Shipping.exe</pre>
                     <div class="dl-source-picker">
                     <span class="dl-source-label">Download source:</span>
                     <label class="dl-source-option">
-                        <input type="radio" name="dl-source" value="oureveryday" checked> MidraEveryDay
+                        <input type="radio" name="dl-source" value="freelua" checked> Free Providers
                     </label>
                     <label class="dl-source-option">
                         <input type="radio" name="dl-source" value="hubcap"> Hubcap
@@ -1618,14 +1628,6 @@ start YourGame-Shipping.exe</pre>
                         </select>
                         <button id="ryuu-request-branch-btn" class="btn btn-sm" style="font-size:10px; padding:2px 6px; margin-top:3px; width:100%;" title="Request this branch from Ryuu (needs premium API key)">Request Branch</button>
                     </div>
-                    <div style="margin-top:6px;">
-                        <label style="font-size:12px;">File type:</label>
-                        <select id="ryuu-file-type" style="width:100%; font-size:12px; margin-top:2px;">
-                            <option value="zip">ZIP (lua + manifests)</option>
-                            <option value="lua">Lua only</option>
-                            <option value="manifest">Manifests only</option>
-                        </select>
-                    </div>
                 </div>
                 <div id="dl-local-row" style="display:none; margin-top:8px; padding-left:4px; display:none;">
                     <div style="display:flex; gap:8px; align-items:center;">
@@ -1641,16 +1643,18 @@ start YourGame-Shipping.exe</pre>
                     </div>
                 </div>
                 <div style="margin-top:8px; padding-left:4px;">
-                    <div style="font-size:11px; opacity:0.7; margin-bottom:4px;">Depot OS:</div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;">
+                        <span style="font-size:11px; opacity:0.7;">Depot OS:</span>
+                        <a href="#" id="dl-depot-advanced" style="font-size:11px; color:var(--accent,#4a9eff); text-decoration:none;">Advanced</a>
+                    </div>
                     <select id="dl-target-os" style="display:none">
-                        <option value="">Auto</option>
                         <option value="windows">Windows</option>
                         <option value="linux">Linux</option>
                         <option value="all">All depots</option>
                     </select>
                     <div class="custom-select" id="dl-target-os-ui">
                         <div class="custom-select-display">
-                            <span class="custom-select-text">Auto</span>
+                            <span class="custom-select-text">Windows</span>
                             <span class="custom-select-arrow">&#9662;</span>
                         </div>
                         <div class="custom-select-dropdown hidden"></div>
@@ -1663,6 +1667,7 @@ start YourGame-Shipping.exe</pre>
                         <button id="dl-ddmod-dest-browse" class="btn btn-sm">Browse</button>
                         <button id="dl-ddmod-dest-clear" class="btn btn-sm">Clear</button>
                     </div>
+                    <div id="dl-ddmod-dest-warning" class="hidden" style="font-size:11px; color:#e0a030; margin-top:4px;">This is outside your Steam libraries — Steam won't see this install unless the folder is added as one.</div>
                 </div>
                 <button id="dl-fastest" class="download-option" data-tooltip="Adds the game to Steam's library. Open Steam to download. No depot pull is performed by SteaMidra.">
                     <svg class="dl-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
@@ -1671,18 +1676,18 @@ start YourGame-Shipping.exe</pre>
                         <span class="dl-desc" id="dl-fastest-desc" data-i18n="Adds the game to Steam's library. Open Steam to download.">Adds the game to Steam's library. Open Steam to download.</span>
                     </div>
                 </button>
+                <button id="dl-ddmod" class="download-option" data-tooltip="Downloads depot content directly from Steam CDN using the built-in native downloader; falls back to DepotDownloaderMod (requires .NET 9) if a depot fails">
+                    <svg class="dl-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    <div class="dl-info">
+                        <span class="dl-title">Native download (DDMod fallback)</span>
+                        <span class="dl-desc">Downloads directly from Steam CDN. Falls back to DepotDownloaderMod if needed (requires .NET 9).</span>
+                    </div>
+                </button>
                 <button id="dl-older" class="download-option" data-tooltip="Download a specific older version of the game — choose between DepotDownloaderMod or Steam (Native)">
                     <svg class="dl-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
                     <div class="dl-info">
                         <span class="dl-title">Download Older Version</span>
                         <span class="dl-desc">Pick a specific older version via DDMod or Steam (Native).</span>
-                    </div>
-                </button>
-                <button id="dl-ddmod" class="download-option" data-tooltip="Download directly using DepotDownloaderMod with depot keys from the selected source (requires .NET 9)">
-                    <svg class="dl-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                    <div class="dl-info">
-                        <span class="dl-title">Direct download via DDMod</span>
-                        <span class="dl-desc">Downloads game files directly using DepotDownloaderMod with keys from the selected source (requires .NET 9)</span>
                     </div>
                 </button>
             </div>
@@ -1740,7 +1745,7 @@ start YourGame-Shipping.exe</pre>
                         <span class="dl-desc">Downloads game files directly using DDMod. Works on all platforms.</span>
                     </div>
                 </button>
-                <button id="older-method-steam" class="download-option" data-tooltip="Uses Steam to download — faster for large games">
+                <button id="older-method-steam" class="download-option platform-win" data-tooltip="Uses Steam to download — faster for large games">
                     <svg class="dl-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                     <div class="dl-info">
                         <span class="dl-title">Steam (Native)</span>
@@ -1825,7 +1830,7 @@ start YourGame-Shipping.exe</pre>
                 <div class="dl-source-picker" style="margin-bottom:10px;">
                     <span class="dl-source-label">Lua source:</span>
                     <label class="dl-source-option">
-                        <input type="radio" name="steam-home-source" value="oureveryday" checked> MidraEveryDay
+                        <input type="radio" name="steam-home-source" value="freelua" checked> Free Providers
                     </label>
                     <label class="dl-source-option">
                         <input type="radio" name="steam-home-source" value="hubcap"> Hubcap
@@ -1915,7 +1920,7 @@ start YourGame-Shipping.exe</pre>
                 <div class="dl-source-picker" style="margin-bottom:10px;">
                     <span class="dl-source-label">Lua source:</span>
                     <label class="dl-source-option">
-                        <input type="radio" name="ddmod-home-source" value="oureveryday" checked> MidraEveryDay
+                        <input type="radio" name="ddmod-home-source" value="freelua" checked> Free Providers
                     </label>
                     <label class="dl-source-option">
                         <input type="radio" name="ddmod-home-source" value="hubcap"> Hubcap
@@ -1952,33 +1957,83 @@ start YourGame-Shipping.exe</pre>
                     </select>
                 </div>
                 <div style="margin-bottom:10px;">
-                    <div style="font-size:11px; opacity:0.7; margin-bottom:4px;">Depot OS:</div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;">
+                        <span style="font-size:11px; opacity:0.7;">Depot OS:</span>
+                        <a href="#" id="ddmod-home-depot-advanced" style="font-size:11px; color:var(--accent,#4a9eff); text-decoration:none;">Advanced</a>
+                    </div>
                     <select id="ddmod-home-target-os" style="display:none">
-                        <option value="">Auto</option>
                         <option value="windows">Windows</option>
                         <option value="linux">Linux</option>
                         <option value="all">All depots</option>
                     </select>
                     <div class="custom-select" id="ddmod-home-target-os-ui">
                         <div class="custom-select-display">
-                            <span class="custom-select-text">Auto</span>
+                            <span class="custom-select-text">Windows</span>
                             <span class="custom-select-arrow">&#9662;</span>
                         </div>
                         <div class="custom-select-dropdown hidden"></div>
                     </div>
                 </div>
                 <div style="margin-bottom:10px;">
-                    <div style="font-size:11px; opacity:0.7; margin-bottom:4px;">Download location:</div>
+                    <div style="font-size:11px; opacity:0.7; margin-bottom:4px;">DDMod download location:</div>
                     <div style="display:flex; gap:8px; align-items:center;">
                         <input type="text" id="ddmod-home-dest-path" readonly placeholder="Choose where DDMod should download..." style="flex:1; font-size:12px;">
                         <button id="ddmod-home-dest-browse" class="btn btn-sm">Browse</button>
                         <button id="ddmod-home-dest-clear" class="btn btn-sm">Clear</button>
                     </div>
+                    <div id="ddmod-home-dest-warning" class="hidden" style="font-size:11px; color:#e0a030; margin-top:4px;">This is outside your Steam libraries — Steam won't see this install unless the folder is added as one.</div>
                 </div>
             </div>
             <div class="modal-footer">
                 <button id="ddmod-home-download" class="btn btn-primary">Download via DDMod</button>
                 <button class="btn modal-cancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Advanced Depot Picker Modal -->
+    <div id="depot-picker-modal" class="modal hidden">
+        <div class="modal-overlay"></div>
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h2 id="depot-picker-title">Select Depots</h2>
+                <button class="modal-close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div id="depot-picker-loading" class="loading-spinner">Loading depots...</div>
+                <div id="depot-picker-empty" class="hidden" style="font-size:12px;opacity:0.7;padding:8px 0;">Steam has no depot list for this App ID.</div>
+                <div class="data-table hidden" id="depot-picker-table" style="max-height:340px;overflow-y:auto;">
+                    <table>
+                        <thead><tr><th style="width:36px;"></th><th>Depot</th><th style="width:110px;">OS</th><th style="width:86px;">Size</th></tr></thead>
+                        <tbody id="depot-picker-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer" style="display:flex;align-items:center;">
+                <button id="depot-picker-steamdb" class="btn" style="margin-right:auto;color:var(--accent,#4a9eff);border-color:var(--accent,#4a9eff);">Open SteamDB</button>
+                <button id="depot-picker-ok" class="btn btn-primary" disabled>OK</button>
+                <button class="btn modal-cancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Depot File Explorer Modal -->
+    <div id="depot-files-modal" class="modal hidden">
+        <div class="modal-overlay"></div>
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h2 id="depot-files-title">Depot Files</h2>
+                <button class="modal-close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div id="depot-files-loading" class="loading-spinner">Reading depot manifest... This can take a minute.</div>
+                <div id="depot-files-empty" class="hidden" style="font-size:12px;opacity:0.7;padding:8px 0;"></div>
+                <div id="depot-files-list" class="hidden" style="max-height:380px;overflow:auto;border:1px solid var(--border,rgba(255,255,255,0.12));border-radius:6px;padding:6px 8px;font-size:12px;"></div>
+            </div>
+            <div class="modal-footer" style="display:flex;align-items:center;">
+                <button id="depot-files-deselect" class="btn" style="margin-right:auto;">Deselect All</button>
+                <button class="btn modal-cancel">Cancel</button>
+                <button id="depot-files-ok" class="btn btn-primary" disabled>OK</button>
             </div>
         </div>
     </div>
@@ -1992,7 +2047,16 @@ start YourGame-Shipping.exe</pre>
                 <button class="modal-close">&times;</button>
             </div>
             <div class="modal-body">
-                <div id="version-loading" class="loading-spinner">Loading depot history...</div>
+                <div id="version-loading" class="loading-spinner">Loading version history...</div>
+                <div id="version-list" class="hidden" style="max-height:340px;overflow-y:auto;"></div>
+                <div style="display:flex;gap:6px;margin-top:8px;align-items:center;">
+                    <input id="version-id-search" type="text" placeholder="Search by Manifest GID or Build ID..." style="flex:1;font-family:monospace;font-size:12px;padding:6px 8px;">
+                    <button id="version-id-search-btn" class="btn" style="padding:6px 10px;font-size:12px;">Download</button>
+                </div>
+                <div style="text-align:right;margin-top:6px;">
+                    <button id="version-advanced-toggle" class="btn" style="padding:4px 10px;font-size:11px;opacity:0.75;">Advanced: pick depots manually</button>
+                </div>
+                <div id="version-advanced" class="hidden">
                 <div id="version-table" class="data-table hidden">
                     <table>
                         <thead><tr><th>Depot ID</th><th>Manifest ID</th><th>Date</th><th>Branch</th><th>Source</th><th>Select</th></tr></thead>
@@ -2018,19 +2082,20 @@ start YourGame-Shipping.exe</pre>
                 </div>
                 <div style="margin-top:12px;border-top:1px solid var(--border,rgba(255,255,255,0.12));padding-top:10px;">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-                        <label style="font-size:12px;font-weight:600;opacity:0.8;">Manual Depot / Manifest IDs</label>
+                        <label style="font-size:12px;font-weight:600;opacity:0.8;">Manual Build / Depot / Manifest IDs</label>
                         <div style="display:flex;gap:6px;">
                             <button id="version-edit-toggle" class="btn" style="padding:6px 10px;font-size:12px;">Edit Depots</button>
                             <button id="version-import-html" class="btn" style="padding:6px 10px;font-size:12px;">Import HTML</button>
                         </div>
                     </div>
-                    <textarea id="version-manual-input" rows="4" placeholder="One per line, for example:&#10;939851=2233225956230312354&#10;939852 45510479311498930" style="width:100%;box-sizing:border-box;margin-top:6px;font-family:monospace;font-size:12px;"></textarea>
-                    <div style="font-size:11px;opacity:0.65;margin-top:4px;">Use this when the history list is empty or SteamDB blocks the request. Format: depot ID, then manifest GID. Import HTML lists saved SteamDB depot pages above so you can select them.</div>
+                    <div style="font-size:11px;opacity:0.65;margin-top:4px;">Use this when the history list is empty or SteamDB blocks the request. Format: build ID (optional), depot ID, then manifest GID — depot ID and manifest GID alone (939851=2233225956230312354) also still works. Import HTML lists saved SteamDB depot pages above so you can select them. Without a build ID, the latest build ID will be set for the game even if the files are for an older build.</div>
+                    <textarea id="version-manual-input" rows="4" placeholder="One per line, example:&#10;24424450-3751951-4397710407098141927&#10;24424450 3751951 4397710407098141927" style="width:100%;box-sizing:border-box;margin-top:6px;font-family:monospace;font-size:12px;"></textarea>
                 </div>
+                </div><!-- /version-advanced -->
             </div>
             <div class="modal-footer">
-                <button id="version-download" class="btn btn-primary" disabled>Download Selected</button>
-                <button id="version-manual-download" class="btn">Download Manual IDs</button>
+                <button id="version-download" class="btn btn-primary" disabled data-tooltip="Select a version first">Download Selected</button>
+                <button id="version-manual-download" class="btn" style="display:none;">Download Manual IDs</button>
                 <button class="btn modal-cancel">Cancel</button>
             </div>
         </div>
@@ -2130,16 +2195,43 @@ start YourGame-Shipping.exe</pre>
                 <div style="display:flex;flex-direction:column;gap:10px;">
                     <button id="library-delete-applist" class="btn btn-primary" style="text-align:left;padding:12px 16px;">
                         <strong>Remove from library</strong>
-                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;">Removes the stplug-in Lua entry. Game files stay on disk.</span>
+                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;white-space:normal;">Removes the stplug-in Lua entry. Game files stay on disk.</span>
                     </button>
                     <button id="library-delete-full" class="btn btn-danger" style="text-align:left;padding:12px 16px;">
                         <strong>Remove completely</strong>
-                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;">Permanently deletes all game files from disk. This cannot be undone.</span>
+                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;white-space:normal;">Permanently deletes all game files from disk. This cannot be undone.</span>
                     </button>
                 </div>
             </div>
             <div class="modal-footer">
                 <button class="btn modal-cancel" id="library-delete-cancel-footer">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Cancel download modal -->
+    <div id="queue-cancel-modal" class="modal hidden">
+        <div class="modal-overlay"></div>
+        <div class="modal-content" style="max-width:440px;">
+            <div class="modal-header">
+                <h2>Cancel Download</h2>
+                <button class="modal-close" id="queue-cancel-close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p style="margin-bottom:14px;opacity:0.9;">Cancel <strong id="queue-cancel-game-name"></strong>?</p>
+                <div style="display:flex;flex-direction:column;gap:10px;">
+                    <button id="queue-cancel-keep" class="btn btn-primary" style="text-align:left;padding:12px 16px;">
+                        <strong>Keep files</strong>
+                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;white-space:normal;">Stops the download. Anything already on disk stays.</span>
+                    </button>
+                    <button id="queue-cancel-delete" class="btn btn-danger" style="text-align:left;padding:12px 16px;">
+                        <strong>Remove everything</strong>
+                        <span style="display:block;font-size:12px;opacity:0.7;margin-top:3px;white-space:normal;">Stops the download and deletes all game files from disk. This cannot be undone.</span>
+                    </button>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn modal-cancel" id="queue-cancel-dismiss">Do nothing</button>
             </div>
         </div>
     </div>
@@ -2242,7 +2334,7 @@ start YourGame-Shipping.exe</pre>
                 <div id="dlc-check-bulk-actions" style="display:none;gap:8px;flex-wrap:wrap;">
                     <span style="font-size:12px;color:var(--fg-muted);align-self:center;">Download checked DLCs through:</span>
                     <button class="btn dlc-bulk-dl" data-source="hubcap">Hubcap</button>
-                    <button class="btn dlc-bulk-dl" data-source="oureveryday">MidraEveryDay</button>
+                    <button class="btn dlc-bulk-dl" data-source="freelua">Free Providers</button>
                     <button class="btn dlc-bulk-dl" data-source="ryuu">Ryuu</button>
                     <button class="btn dlc-bulk-dl" data-source="local">Local files</button>
                 </div>
@@ -2257,19 +2349,19 @@ start YourGame-Shipping.exe</pre>
     <!-- Log panel removed — Logs button opens native GlobalLogWindow via bridge -->
 
     <!-- Scripts -->
-    <script src="js/bridge.js"></script>
-    <script src="js/components.js"></script>
-    <script src="js/tooltips.js"></script>
+    <script src="js/bridge.js?v=668d"></script>
+    <script src="js/components.js?v=668d"></script>
+    <script src="js/tooltips.js?v=668d"></script>
     <script src="js/i18n.js"></script>
-    <script src="js/app.js"></script>
-    <script src="js/store.js"></script>
-    <script src="js/library.js"></script>
-    <script src="js/downloads.js"></script>
-    <script src="js/fixgame.js"></script>
-    <script src="js/cloudsaves.js"></script>
-    <script src="js/settings.js"></script>
-    <script src="js/bulk_import.js"></script>
-    <script src="js/dlc_check.js"></script>
+    <script src="js/app.js?v=668d"></script>
+    <script src="js/store.js?v=668d"></script>
+    <script src="js/library.js?v=668d"></script>
+    <script src="js/downloads.js?v=668d"></script>
+    <script src="js/fixgame.js?v=668d"></script>
+    <script src="js/cloudsaves.js?v=668d"></script>
+    <script src="js/settings.js?v=668d"></script>
+    <script src="js/bulk_import.js?v=668d"></script>
+    <script src="js/dlc_check.js?v=668d"></script>
     <div id="confirm-dialog" class="modal hidden">
         <div class="modal-overlay"></div>
         <div class="modal-content" style="max-width:400px;">

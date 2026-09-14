@@ -30,7 +30,7 @@ from sff.fzf import run_fzf
 from sff.network.http_utils import download_to_tempfile
 
 logger = logging.getLogger(__name__)
-from sff.lua.endpoints import get_hubcap, get_oureverday, get_ryuu, get_depotbox
+from sff.lua.endpoints import get_hubcap, get_freelua, get_ryuu, get_depotbox
 from sff.ui.prompts import prompt_confirm, prompt_file, prompt_select, prompt_text
 from sff.core.storage.settings import get_setting, set_setting
 from sff.core.strings import STEAM_WEB_API_KEY
@@ -246,9 +246,10 @@ def _depotcache_for(steam_path):
     return Path(steam_path) / "depotcache"
 
 
-def _download_from_endpoint(dest, app_id, source, steam_path=None, request_update=None):
-    if source == LuaEndpoint.OUREVERYDAY:
-        return get_oureverday(dest, app_id)
+def _download_from_endpoint(dest, app_id, source, steam_path=None, request_update=None,
+                            branch=None, file_type=None):
+    if source == LuaEndpoint.FREELUA:
+        return get_freelua(dest, app_id, depotcache=_depotcache_for(steam_path))
     if source == LuaEndpoint.HUBCAP:
         return get_hubcap(dest, app_id, depotcache=_depotcache_for(steam_path))
     if source == LuaEndpoint.RYUU:
@@ -257,9 +258,11 @@ def _download_from_endpoint(dest, app_id, source, steam_path=None, request_updat
             app_id,
             depotcache=_depotcache_for(steam_path),
             request_update=request_update,
+            branch=branch,
+            file_type=file_type,
         )
     if source == LuaEndpoint.DEPOTBOX:
-        return get_depotbox(dest, app_id)
+        return get_depotbox(dest, app_id, depotcache=_depotcache_for(steam_path))
     return None
 
 
@@ -283,7 +286,7 @@ def download_lua(dest, os_type):
     return LuaResult(lua_path, None, LuaChoiceReturnCode.LOOP, endpoint=source)
 
 
-def download_lua_direct(dest, app_id, source, steam_path=None, request_update=None):
+def download_lua_direct(dest, app_id, source, steam_path=None, request_update=None, branch=None, file_type=None):
     """Download Lua for a known app_id/source pair without CLI prompts."""
     return _download_from_endpoint(
         dest,
@@ -291,4 +294,6 @@ def download_lua_direct(dest, app_id, source, steam_path=None, request_update=No
         source,
         steam_path=steam_path,
         request_update=request_update,
+        branch=branch,
+        file_type=file_type,
     )

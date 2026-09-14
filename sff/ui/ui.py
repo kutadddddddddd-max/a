@@ -606,6 +606,10 @@ class UI:
         from sff.game.game_specific import GameHandler
         from sff.core.storage.vdf import get_steam_libs
         injection_manager = self.app_list_man or self.sls_man
+        if injection_manager is None:
+            msg = "Game injection manager not configured (Injection or SLSteam required)."
+            print(msg)
+            return False, msg
         steam_libs = get_steam_libs(self.steam_path)
         lib_path = steam_libs[0] if steam_libs else self.steam_path
         provider = self._steam_provider()
@@ -732,33 +736,37 @@ class UI:
                 "Paste in here the folder you'd like to move them to "
                 "(Blank defaults to Downloads folder):"
             )
-            default_dir = False
-            unique_name = f"{parsed_lua.app_id}_{time.time()}"
-            if str(dst) == ".":
-                default_dir = True
-                dst = Path.home() / f"Downloads/{unique_name}"
-                dst.mkdir(parents=True, exist_ok=True)
-            for file in manifests:
-                shutil.move(file, dst / file.name)
-                print(f"{file.name} moved")
-            do_zip = prompt_confirm(
-                "Would you like to ZIP these files along with the lua? "
-                "(Zip manifests for use on Linux)"
-            )
-            if do_zip:
-                with (dst / f"{parsed_lua.app_id}.lua").open(
-                    "w", encoding="utf-8"
-                ) as f:
-                    f.write(parsed_lua.contents)
-                if default_dir:
-                    target_zip = dst.parent / f"{unique_name}.zip"
-                    zip_folder(dst, target_zip)
-                    shutil.rmtree(dst)
-                else:
-                    target_zip = dst / f"{unique_name}.zip"
-                    zip_folder(dst, target_zip)
-                    for file in map(lambda x: dst / x.name, manifests):
-                        file.unlink(missing_ok=True)
+            if dst is None:
+                # no folder picked — avoid crashing on dst / ... below
+                print(Fore.YELLOW + "No destination selected — leaving files in the depotcache folder." + Style.RESET_ALL)
+            else:
+                default_dir = False
+                unique_name = f"{parsed_lua.app_id}_{time.time()}"
+                if str(dst) == ".":
+                    default_dir = True
+                    dst = Path.home() / f"Downloads/{unique_name}"
+                    dst.mkdir(parents=True, exist_ok=True)
+                for file in manifests:
+                    shutil.move(file, dst / file.name)
+                    print(f"{file.name} moved")
+                do_zip = prompt_confirm(
+                    "Would you like to ZIP these files along with the lua? "
+                    "(Zip manifests for use on Linux)"
+                )
+                if do_zip:
+                    with (dst / f"{parsed_lua.app_id}.lua").open(
+                        "w", encoding="utf-8"
+                    ) as f:
+                        f.write(parsed_lua.contents)
+                    if default_dir:
+                        target_zip = dst.parent / f"{unique_name}.zip"
+                        zip_folder(dst, target_zip)
+                        shutil.rmtree(dst)
+                    else:
+                        target_zip = dst / f"{unique_name}.zip"
+                        zip_folder(dst, target_zip)
+                        for file in map(lambda x: dst / x.name, manifests):
+                            file.unlink(missing_ok=True)
         print(Fore.GREEN + "\nSuccess! ", end="")
         if move_files and dst:
             if do_zip and target_zip:
@@ -843,7 +851,7 @@ class UI:
         else:
             downloader.download_manifests(parsed_lua, auto_manifest=True)
         from sff.downloads.dotnet_utils import ensure_dotnet_9
-        from sff.downloads.depot_downloader import run_download, filter_depots_by_os
+        from sff.downloads.depot_downloader import run_download, filter_depots_by_os, resolve_target_os
         from pathvalidate import sanitize_filename
         # Run DDMod on every platform when .NET 9 is present. Linux
         # earlier branched on SLSteam to skip DDMod entirely, but that
@@ -879,9 +887,10 @@ class UI:
                 _app_info = provider.get_single_app_info(int(parsed_lua.app_id))
             except Exception:
                 _app_info = None
-            _selected = filter_depots_by_os(_selected, _app_info, print_fn=print)
+            _target_os = resolve_target_os(_selected, _app_info, print_fn=print)
+            _selected = filter_depots_by_os(_selected, _app_info, print_fn=print, os_name=_target_os)
             _download_ok, _download_size = run_download(
-                _game_data, _selected, lib_path, self.steam_path, print_fn=print
+                _game_data, _selected, lib_path, self.steam_path, print_fn=print, os_name=_target_os
             )
         else:
             if sys.platform != "win32":
@@ -940,16 +949,20 @@ class UI:
             )
         return MainReturnCode.LOOP
 
-    def process_from_store(self, app_id: str, manifest_override: dict, use_hubcap: bool, lib_path=None):
+    def process_from_store(self, app_id: str, manifest_override: dict, use_hubcap: bool, lib_path=None, print_fn=print, force_ddmod: bool = False, build_id_override: str = "", lua_source: str = "", request_update: bool = False):
         """Full download pipeline triggered from the Store tab version picker.
         Downloads game files via DepotDownloaderMod, then writes ACF so
         Steam shows a Play button instead of Update/Install.
         lib_path: pre-selected Steam library path; skips the interactive prompt when provided.
+        print_fn: routes run_download's progress lines to the caller.
+        force_ddmod: skip the native CDN downloader, use DDMod only.
+        lua_source: explicit provider ("hubcap"/"ryuu"/"depotbox"/"freelua");
+                    overrides use_hubcap. Kept for the Home-tab download flow.
         """
         import time
         from pathvalidate import sanitize_filename
         from sff.downloads.dotnet_utils import ensure_dotnet_9
-        from sff.downloads.depot_downloader import run_download, filter_depots_by_os, MANIFESTS_TMP
+        from sff.downloads.depot_downloader import run_download, filter_depots_by_os, resolve_target_os, MANIFESTS_TMP
         from sff.lua.choices import download_lua_direct
         from sff.lua.manager import parse_lua_contents
         start_time = time.time()
@@ -960,13 +973,20 @@ class UI:
             return MainReturnCode.LOOP_NO_PROMPT
         saved_lua = Path.cwd() / "saved_lua"
         saved_lua.mkdir(exist_ok=True)
-        source = LuaEndpoint.HUBCAP if use_hubcap else LuaEndpoint.OUREVERYDAY
+        _src_map = {
+            "hubcap": LuaEndpoint.HUBCAP, "ryuu": LuaEndpoint.RYUU,
+            "depotbox": LuaEndpoint.DEPOTBOX, "freelua": LuaEndpoint.FREELUA,
+        }
+        source = _src_map.get(lua_source) or (LuaEndpoint.HUBCAP if use_hubcap else LuaEndpoint.FREELUA)
         print(
             Fore.CYAN
             + f"\nDownloading Lua for app {app_id} from {source.value}…"
             + Style.RESET_ALL
         )
-        lua_path = download_lua_direct(saved_lua, app_id, source, self.steam_path)
+        lua_path = download_lua_direct(
+            saved_lua, app_id, source, self.steam_path,
+            request_update=request_update if source == LuaEndpoint.RYUU else None,
+        )
         if lua_path is None:
             print(Fore.RED + "Failed to download Lua file. Aborting." + Style.RESET_ALL)
             return MainReturnCode.LOOP_NO_PROMPT
@@ -1015,6 +1035,13 @@ class UI:
             print(Fore.YELLOW + "\nAdding to SLSSteam config:" + Style.RESET_ALL)
             self.sls_man.add_ids(parsed_lua)
             self.sls_man.dlc_check(self.provider, int(parsed_lua.app_id), auto_add_depot_dlcs=True)
+            if manifest_override:
+                try:
+                    from sff.linux.yaml_config import add_manifest_id
+                    for _did, _mid in manifest_override.items():
+                        add_manifest_id(self.sls_man.sls_config_path, str(_did), str(_mid))
+                except Exception:
+                    pass
             try:
                 from sff.linux.slssteam import detect_steam_type, patch_slssteam_config
                 patch_slssteam_config(detect_steam_type(), print)
@@ -1053,10 +1080,44 @@ class UI:
         )
         use_parallel = get_setting(Settings.USE_PARALLEL_DOWNLOADS)
         print(Fore.YELLOW + "\nPre-downloading manifests for DepotDownloaderMod:" + Style.RESET_ALL)
-        if use_parallel:
-            downloader.download_manifests_parallel(parsed_lua, auto_manifest=False, manifest_override=manifest_override)
-        else:
-            downloader.download_manifests(parsed_lua, auto_manifest=False, manifest_override=manifest_override)
+        try:
+            if use_parallel:
+                _mf_written = downloader.download_manifests_parallel(parsed_lua, auto_manifest=False, manifest_override=manifest_override)
+            else:
+                _mf_written = downloader.download_manifests(parsed_lua, auto_manifest=False, manifest_override=manifest_override)
+        except Exception as exc:
+            logger.warning("manifest pre-download raised for app %s: %s", app_id, exc)
+            _mf_written = []
+        _mf_have = {p.stem.split("_", 1)[0] for p in (_mf_written or []) if "_" in p.stem}
+        _mf_missing = [str(d) for d in (manifest_override or {}) if str(d) not in _mf_have]
+        if manifest_override and not _mf_have:
+            # Every source checked and nothing had the manifest: local cache,
+            # the provider bundle (Hubcap/Ryuu/DepotBox write into depotcache
+            # and were preseeded above), ManifestHub, GMRC mirrors, GitHub.
+            # Without it the downloader can't know which files belong to the
+            # depot, so stop instead of "downloading" 0 bytes.
+            _err = (
+                "Cannot download: no manifest is available for this game yet. "
+                "Checked local cache, ManifestHub, GMRC mirrors, GitHub and the "
+                "manifest providers - none had it. Manifests usually appear "
+                "hours to a few days after a game updates; try an older build "
+                "from the version picker, or retry later."
+            )
+            logger.warning("No manifest found for app %s from ANY source - aborting", app_id)
+            print_fn(Fore.RED + "\n" + _err + Style.RESET_ALL)
+            self.notification_service.show_error("Manifests unavailable", f"{app_id}: {_err}")
+            return MainReturnCode.DOWNLOAD_FAILED
+        if _mf_missing:
+            logger.warning(
+                "Manifests unavailable for app %s, depot(s): %s", app_id, ", ".join(_mf_missing)
+            )
+            print_fn(
+                Fore.YELLOW
+                + f"\nNo manifest could be fetched for depot(s): {', '.join(_mf_missing)}. "
+                  + "Steam no longer serves manifests to anonymous clients, so these depots "
+                  + "will most likely download 0 bytes."
+                + Style.RESET_ALL
+            )
         print(Fore.YELLOW + "\nChecking .NET 9 runtime:" + Style.RESET_ALL)
         if not ensure_dotnet_9():
             print(Fore.RED + ".NET 9 is required for DepotDownloaderMod. Aborting download." + Style.RESET_ALL)
@@ -1080,24 +1141,31 @@ class UI:
             _app_info_os = provider.get_single_app_info(int(parsed_lua.app_id))
         except Exception:
             _app_info_os = None
-        selected_depots = filter_depots_by_os(selected_depots, _app_info_os, print_fn=print)
-        print(Fore.YELLOW + "\nDownloading game files via DepotDownloaderMod:" + Style.RESET_ALL)
+        _target_os = resolve_target_os(selected_depots, _app_info_os, print_fn=print_fn)
+        selected_depots = filter_depots_by_os(selected_depots, _app_info_os, print_fn=print_fn, os_name=_target_os)
+        print_fn(Fore.YELLOW + "\nDownloading game files via DepotDownloaderMod:" + Style.RESET_ALL)
         download_ok, size_on_disk = run_download(
-            game_data, selected_depots, lib_path, self.steam_path, print_fn=print,
+            game_data, selected_depots, lib_path, self.steam_path, print_fn=print_fn, os_name=_target_os,
+            force_ddmod=force_ddmod,
         )
         try:
             import shutil as _shutil
             _shutil.rmtree(MANIFESTS_TMP, ignore_errors=True)
         except Exception:
             pass
-        _depotcache = lib_path / "depotcache"
-        for _did, _mid in manifest_override.items():
-            try:
-                (_depotcache / f"{_did}_{_mid}.manifest").unlink(missing_ok=True)
-            except Exception:
-                pass
+        # The manifests stay in depotcache on purpose: the ACF points at them,
+        # and Steam's verify needs them again later. The manifest preserver
+        # restores them if Steam ever wipes them on uninstall.
         buildid = "0"
+        all_depots = {}
         acf_manifest_map = dict(manifest_override)
+        if build_id_override and str(build_id_override).strip().isdigit():
+            # The picker knows which build the chosen manifests belong to.
+            # The Steam API only reports the live public branch, which for
+            # a downgrade is the NEWER build — stamping that into the ACF
+            # made crack checks and Steam keep demanding an update.
+            buildid = str(build_id_override).strip()
+            print(Fore.GREEN + f"Using selected buildid: {buildid}" + Style.RESET_ALL)
         try:
             app_data = provider.get_single_app_info(int(parsed_lua.app_id))
             bid = (
@@ -1106,10 +1174,10 @@ class UI:
                 .get("public", {})
                 .get("buildid")
             )
-            if bid:
+            if bid and buildid == "0":
                 buildid = str(bid)
                 print(Fore.GREEN + f"Resolved buildid: {buildid}" + Style.RESET_ALL)
-            else:
+            elif not bid and buildid == "0":
                 print(Fore.YELLOW + "Could not resolve buildid from Steam API — using 0" + Style.RESET_ALL)
             all_depots = app_data.get("depots", {})
             # Only fill in manifest GIDs that weren't resolved during the
@@ -1127,10 +1195,18 @@ class UI:
                     acf_manifest_map[depot_id] = str(latest_gid)
         except Exception as exc:
             print(Fore.YELLOW + f"Warning: Failed to fetch buildid/latest manifest GIDs: {exc}" + Style.RESET_ALL)
-        print(Fore.YELLOW + "\nACF Writing (post-download):" + Style.RESET_ALL)
-        acf.write_acf_direct(parsed_lua, acf_manifest_map, size_on_disk, buildid=buildid)
-        acf.patch_workshop_acf(parsed_lua)
-        ensure_library_has_app(self.steam_path, lib_path, str(parsed_lua.app_id))
+        if download_ok:
+            print(Fore.YELLOW + "\nACF Writing (post-download):" + Style.RESET_ALL)
+            acf.write_acf_direct(parsed_lua, acf_manifest_map, size_on_disk, buildid=buildid)
+            acf.patch_workshop_acf(parsed_lua)
+            ensure_library_has_app(self.steam_path, lib_path, str(parsed_lua.app_id))
+        else:
+            print(
+                Fore.RED
+                + "\nDownload failed — skipping ACF write so Steam doesn't "
+                "show a broken/incomplete install as installed."
+                + Style.RESET_ALL
+            )
         if self.download_manager and _tracking_item:
             self.download_manager.complete_external(_tracking_item, success=download_ok)
         duration = time.time() - start_time
@@ -1140,24 +1216,28 @@ class UI:
             success=download_ok,
             duration=duration,
         )
-        self.notification_service.show_success(
-            "Download Complete",
-            f"Successfully installed {parsed_lua.app_id}",
-        )
         if download_ok:
+            self.notification_service.show_success(
+                "Download Complete",
+                f"Successfully installed {parsed_lua.app_id}",
+            )
             print(
                 Fore.GREEN
                 + "\nDownload complete! Game ready to play."
                 + Style.RESET_ALL
             )
         else:
+            self.notification_service.show_error(
+                "Download Failed",
+                f"{parsed_lua.app_id} did not download completely. Check the log.",
+            )
             print(
-                Fore.YELLOW
-                + "\nDownload finished with warnings. Check output above. "
-                + "Game may still work — try launching from Steam."
+                Fore.RED
+                + "\nDownload failed. Check output above. No ACF was written, "
+                + "so Steam will not show this as installed — retry the download."
                 + Style.RESET_ALL
             )
-        return MainReturnCode.LOOP
+        return MainReturnCode.LOOP if download_ok else MainReturnCode.DOWNLOAD_FAILED
 
     def manage_context_menu(self):
         choice = prompt_select(

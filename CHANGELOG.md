@@ -1,5 +1,155 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Dead provider keys** - Hubcap, Ryuu and DepotBox keys are checked a few seconds after launch and whenever a download uses them. A rejected key shows a dialog offering the provider's site, and that provider stops auto-selecting in download pickers and falls back to Free Providers until a working key is saved.
+- **Offer to restart Steam after pattern prewarm** - when startup fills the LumaCore pattern cache for a new Steam build while the warning banner was showing, SteaMidra now asks whether to restart Steam right away so it loads the patterns.
+- **Games no longer auto-update by default** - on Windows, SteaMidra now installs the manifest-pin helper at startup, so added games stay on their pinned version instead of Steam updating them. Removing the helper in Auto Update Games is respected across restarts. Steam's config and depotcache folders are also created up front.
+- **Store loads without a spinner** - the Store's first page is fetched in the background at startup and results are kept when you switch tabs, so opening the Store or returning to it shows your last search instead of a loading screen.
+
+### Changed
+
+- **Faster Windows installer builds** - the Setup.exe now compresses with zlib instead of solid LZMA. Builds take about seven minutes less; the installer is 150 MB larger. The portable zip is unchanged. CI also caches the Python venv between runs.
+- **Store search is several times faster** - typing a search no longer re-cleans every one of the ~200k game names per query. Results are identical.
+- **Manifest sources prefer free mirrors** - the public GMRC mirrors (steam.run, wudrm, opensteamtool) are gone; they now answer 403/404 everywhere. Manifest fetches try the GitHub manifest mirrors before ManifestHub, so the API-key prompt no longer interrupts a download that a free source can finish.
+- **Download speed limit** - Settings has a "Download Speed Limit (MB/s, 0 = no limit)" box that caps the built-in downloader's wire rate across all chunks and parallel depot downloads. Does not apply to Steam/LumaCore downloads or DepotDownloaderMod.
+- **Ryuu key hints** - Ryuu links now open generator.ryuu.lol/api, and the key dialog and Settings tooltip say to log in first: the key shows up as "auth_key" only after signing in.
+- **SLSsteam installs via Headcrab** - Linux SLSsteam installs run the h3adcr-b Headcrab script, which keeps the Steam client at a version the injection supports. The background update check won't install while Steam is running.
+- **Steam Updates tile on Linux** - the Home tab's block/unblock tile works on Linux too. Turning client auto-updates back on is one click, not a steam.cfg edit.
+- **Asks before closing Steam** - Linux Setup and the hash fix confirm before closing a running Steam client, so they never kill a game mid-session.
+
+### Removed
+
+- **No more post-download auto-update prompt** - finishing a download no longer asks whether to enable auto-updates for the game. Enable them per game in Auto Update Games, or set them on for all new games in Settings.
+
+### Fixed
+
+- **Ryuu and DepotBox games download again** - Ryuu premium-key and DepotBox Lua files no longer arrive without their manifest files, so the game is complete when Steam starts pulling it instead of idling at zero.
+- **Retrying a game after lost manifests** - a download interrupted by provider rate limits left a partial Lua behind, and every retry reused it: the depot came up keyless, the game appeared added, and nothing downloaded. Free Providers now check that the cached Lua has real keys and its manifests are on disk, and refetch when either is missing.
+- **Windows downloads use LumaCore again** - 6.6.7d switched Windows to the built-in downloader. Windows now registers the game and hands the files to Steam/LumaCore. If registration fails, usually because Steam holds the files locked, the download says so instead of claiming the game is in your library.
+- **Downloads stalling on "Parsing Lua..."** - the check for whether a game is already registered re-scanned the whole Steam plug-in folder and the full game list to answer one yes-or-no question; it now reads that game's file directly.
+- **Warns when Steam won't close** - download setup logs a warning if the kill leaves Steam running; the locked config writes that follow used to fail silently.
+- **"No cached LumaCore support data" on new Steam builds** - the pattern cache prewarm could fail to find patterns that existed, leaving the banner up. Launching SteaMidra after a Steam update now fills the cache again, and the banner clears right away once it confirms the current build's patterns are all in place.
+- **Ryuu downloads for games without a public branch** - the premium API route always asked for branch "public", which Ryuu answers 404 for on most games. It now requests the branch only when one is picked; downloads work out of the box.
+- **Recently Updated stuck at old dates** - the Store list now sorts and labels by Steam's last-modified stamp.
+- **Store loading placeholder** - while a page loads, the Store now shows placeholder cards shaped like the real grid (or rows in list view) instead of a strip of thin bars.
+- **Startup tray message fixed** - the balloon SteaMidra shows when it starts no longer says the app is running in the system tray while its window is clearly open. It now reads "Icon added to the system tray. Right-click it for the menu."
+- **Enter no longer clears the log window** - pressing Enter in the log viewer did nothing useful because the Clear button swallowed it as the dialog default; it is gone.
+- **Saved badge no longer covers buttons** - the "✓ Saved" marker on stored API keys sat on top of the neighboring Save/Test buttons instead of the input field.
+
+## 6.6.7d
+
+### New
+
+- **Free Providers source** - a new default download source that chains the keyless providers in priority order: trionine ManifestHub (depot keys + live manifest pins built the same way the site itself does, backed by the bundled key DB when the shared dump is missing a depot), the revobd bundle (ships real .manifest files), then the steamtoolsapp/ManifestHub and steamtools-games/ManifestHub3 repos. Found manifests are seeded straight into depotcache, so downloads and the depot file explorer skip the mirror cascade. Replaces MidraEveryDay, which only supplied keys.
+- **Advanced depot picker** - an Advanced link next to Depot OS in the download dialogs opens a "Select Depots" list of the game's depots with checkboxes, OS and size columns, and an Open SteamDB link for reference. Picking depots adds a Custom option to Depot OS and the native download fetches exactly those depots, with no OS filtering.
+- **Per-depot file selection** - in the Advanced depot picker, a folder icon next to each depot name opens a "Files" explorer: the depot's full folder/file tree read from its manifest, nested and indented, with sizes and checkboxes per entry. Pick exactly what downloads; Deselect All clears the list, OK keeps the selection (folders left partially ticked download only their ticked children). Selected depots show a "(N selected)" tag; tick everything again to go back to full-depot downloads. Works on both download engines: the native downloader filters at chunk level, DepotDownloaderMod gets a generated -filelist. Needs the depot's manifest + key to be resolvable (any provider you've used, or the bundled key DB); a clear error names the reason otherwise. Your pick is remembered when you reopen the explorer, the "(N selected)" tag counts every file recursively, and picking files auto-ticks the depot in the list.
+- **Relative update dates** - Store cards show "Updated: 3 hours ago" instead of a raw timestamp, with the exact date in the hover tooltip. The label hides when sorting by update date, where it duplicates the sort order.
+- **Key-based source auto-select** - download pickers open on Hubcap if you have a Hubcap key saved (same for Ryuu/DepotBox), Free Providers otherwise.
+
+### Fixed
+
+- **Hubcap key save froze the window** - clicking Save after pasting a Hubcap API key validated the key against Hubcap on the GUI thread, so a slow or unreachable Hubcap froze SteaMidra until the request timed out. The check now runs in the background like every other network action. The Google Drive status check had the same issue (unbounded call to Google) and is now capped at 2 seconds with the email filled in afterwards.
+- **Depot file explorer could hang on "Reading depot manifest..."** - two causes. The explorer's result signal was never forwarded to the page (bridge.js only wires up signals on its whitelist, and this one was missing), so the modal waited forever no matter how fast the fetch was. And the fetch itself reused the download cascade, which can chain minutes of retries (120s CDN waits, interactive ManifestHub key prompts that open invisibly behind the modal); it now reads the local manifest cache first and, on a miss, grabs the key-free revobd bundle (which carries every depot manifest) or the Hubcap/Ryuu bundle you have a key for. Fetched manifests are saved to depotcache, so opening the same depot twice is instant.
+- **Web UI updates needed a browser-cache roulette** - QtWebEngine kept the local js/css on its disk cache and happily served stale copies after an update, so behavior could silently lag the code. Local assets now bypass the HTTP cache entirely, and every script/link tag in the page carries a version stamp that makes stale entries impossible to match.
+- **Depot OS default** - Auto is gone; the select now defaults to your running OS when the game has depots for it, so what you see is what downloads.
+- **Download speed counter** - the native downloader reported decompressed bytes written to disk, so on compressed depots the "MB/s" line read 2-4x your real line speed. It now measures bytes actually pulled from the CDN.
+- **Crack Files on Windows** - applying a community fix could report "Game install folder not found" even when the game was installed, if the main Steam folder wasn't listed in libraryfolders.vdf. The install folder lookup now checks the Steam root like the downgrade flow does.
+- **macOS label** - depot OSes now display as "macOS" instead of "Macosx".
+- **Recently Updated showed stale dates** - the Store's update dates froze around mid-June because the upstream games.json dropped the field they read. Dates now come from Steam's own last-modified stamp, so Recently Updated shows games actually updated this week.
+- **all_games.txt refresh failed with 403** - when Steam rejects the bundled web API key, the Store list update now falls back to the GitHub mirrors instead of reporting an error, so the game list keeps refreshing.
+- **Fake "Downloaded successfully" from DDMod** - DepotDownloaderMod exits 0 even when it never resolved a manifest (Steam stopped serving manifests to anonymous clients), so a depot that wrote zero bytes was logged as a success and the whole download reported Complete. A no-manifest depot that adds no bytes is now marked failed.
+- **Download tab froze on "Done" during a re-download** - re-downloading a game right after deleting it kept showing the old Done row in History while the new download ran invisibly, because events from a fresh run were dropped once a row reached a finished state. A new run now takes over its old row. Failed downloads also keep their error text on the row instead of only in a 4s toast.
+- **Manifest errors invisible on Linux** - when every manifest source (mirrors, GitHub, ManifestHub) failed for a depot, the download carried on silently and the failure only showed up as a "Complete" with missing files. The failing depot is now named in the Downloads tab status line and in debug.log at warning level.
+- **Version download reported Complete on abort** - the store version picker reported success even when the pipeline aborted before downloading anything (failed Lua fetch, missing library choice). It now checks the actual result and shows a failure.
+
+### Improved
+
+- **CDN timeout diagnostics** - "CDN Client timed out. Retrying" now logs at warning level with the Steam connection state (connected/logged_on), so a stale anonymous CM login is identifiable in debug.log instead of looking like a dead CDN.
+- **Store download no longer stalls on Steam's CDN** - the store flow built a Steam CDN client before fetching manifests, retrying 5 times against a connection Steam stopped answering on for accounts that don't own the game. The client's result was ignored by the fetch anyway, so the construction is gone; manifests now go straight to the GMRC mirror / GitHub / ManifestHub cascade. Saves ~2 minutes of dead retries per download with missing manifests.
+- **Ryuu "File type" picker removed** - the download dialog always uses the ZIP bundle (lua + manifests), so the select is gone and the option no longer appears.
+- **ManifestHub is now the default keyless manifest source** - it is tried first (auto-opening the key generator when no valid key is cached), with the GMRC mirrors and GitHub repos as fallbacks. Skipping the key prompt once sticks for the rest of the download instead of asking per depot.
+- **Clear error when no manifest exists anywhere** - if local cache, the provider bundle (Hubcap/Ryuu/DepotBox), ManifestHub, the GMRC mirrors and the GitHub repos all come up empty, the download now stops with "Cannot download: no manifest is available for this game yet" instead of quietly finishing with 0 files. The error says to try an older build or retry later.
+- **ManifestHub key popup rewritten for beginners** - explains what ManifestHub is, that the browser should have opened the key page, that keys last 24 hours, and what happens when you leave the box empty.
+- **Windows downloads skip LumaCore's Steam handoff** - Home tab and source-picked downloads now run the same pipeline as the Store tab on every platform: manifests resolved, then SteaMidra downloads the game files itself via the native CDN downloader, falling back to DepotDownloaderMod. No more "add to library and press Update in Steam". LumaCore still gets the lua + keys so Steam accepts the install. One behavior change: picking Ryuu with a custom Branch in the Home dialog now downloads the public branch (same as Linux always did); use Download Older Version for specific branches.
+- **Downloaded manifests stay in depotcache** - the store pipeline used to delete the depotcache manifests right after DepotDownloaderMod finished, leaving Steam unable to re-read them for Verify integrity or repair (Steam can't fetch them from its own CDN anymore). The files now stay; Steam uses them locally instead. Old versions are still cleaned up when a different manifest is selected.
+
+## 6.6.7c
+
+### Fixed
+
+* Some games use the same ID for the game itself and one of its depots. This confused depot resolution and could stop the right files from being found or downloaded.
+* After a Native or DDMod download finished, Steam could still show the game's install size as 0 and prompt for an update, even though the download completed correctly.
+* Access tokens listed in a game's lua weren't being saved to SLSsteam's config.yaml, even though they were read correctly.
+* The Downloads tab's progress bar looked frozen while SFF checked already-downloaded files — the log kept showing "Verifying X/Y chunks" the whole time, but nothing moved on screen. It now updates in real time.
+* Removed the "pin this version" prompt shown after downloading an older version, since it wasn't reliable. The correct older version still installs either way.
+* The Downloads tab could show the wrong "via [source]" label for a game that was already queued from a different source.
+
+## 6.6.7b
+
+### New
+
+- **Pause and resume downloads** - every active download has a Pause button next to Cancel. Pausing parks the downloader mid-chunk, so resuming continues instantly with no re-verification. Paused downloads survive an app or PC restart and pick back up at their real percentage.
+- **Downloads tab rework** - each row is now a card with the progress filling its background left to right. One entry per game moves between Active Downloads, Download Queue, and History by its status instead of duplicating.
+- **Pick Source prompt** - when a source has nothing for the game, a dialog offers Pick Source or Cancel instead of a dead progress bar.
+- **MigoReleases pattern source** - LumaCore patterns now download from michelegoku3/MigoReleases (pattern branch) as the single source.
+- **SafeMode on Gaming Mode patch** - Patch Gaming Mode now enables SafeMode in SLSsteam's config so a Steam client update disables SLSsteam instead of crashing Steam.
+
+### Fixed
+
+- **Progress accuracy** - the percentage now covers depot downloads only (0% until the first depot starts, 100% when all finish), counts bytes instead of chunks, and weights each depot by its size. The status line and the bar now agree.
+- **DLC luas that list base-game depots** - DDMod no longer aborts with exit -6; each depot downloads under the app that actually grants access to it.
+- **Sledding Game and similar installs** - a lua whose filename isn't an app ID no longer gets its app ID hijacked by an appended DLC entry, and the real game name shows in Active Downloads and History.
+- **Corrupt manifests** - CDN error pages saved as .manifest files are rejected instead of crashing the parser, and the mirror log says what actually failed.
+- **Cancel reporting** - a cancelled download no longer shows "Added to library" or lands in History as Completed.
+- **SLSsteam config.yaml corruption** - regexes that matched newlines could delete unrelated lines when removing a game; all whitespace patterns are now line-safe and every write is bounded to its own section.
+- **Lua hot-reload** - installing or removing a game's Lua now stops Steam first on Linux, since SLSsteam doesn't reliably pick up plugin changes while Steam runs.
+- **Base app ID treated as a depot** - the fake primary-depot line in luas is skipped in download, key, and manifest paths.
+- **steam-jupiter backup filename** - the code now writes the backup where the docs said it would (`/usr/bin/steam-jupiter.bak`).
+
+## 6.6.7a
+
+### New
+
+- **Popular sort** - the Store tab defaults to a Popular order built from Steam's top-selling chart (cached 24h, falls back to recently-updated offline).
+- **Search by GID or Build ID** - the Download Older Version box takes a manifest GID (selects the matching archived row) or a build ID (downloads that build directly through the DepotBox build-details API). Archived rows show the first digits of their GID.
+- **Download location picker** - both older-version flows ask which library to install to when you have more than one.
+- **SteamOS Gaming Mode patch** - Settings can inject SLSsteam into `/usr/bin/steam-jupiter` so ownership works in Gaming Mode, not just Desktop Mode.
+- **Cancel in-flight downloads** - the Downloads tab can stop a running download; the engines poll a cancel flag between depots and chunks, and optionally wipe partial files once the engine stops.
+
+### Fixed
+
+- **Older-version downloads** - show the real game name (local cache first, the GUI never prompts for a name), unified Downloads-tab progress like normal installs (including DDMod's per-file lines), and register with SLSSteam so Steam shows Play instead of Purchase.
+- **Build-ID downgrade on Linux** - removed the Windows-only gate; the flow fetches a missing Lua automatically and closes Steam around the config writes.
+- **Native download speed** - the CDN server list was ignored (a type check always failed) and chunks round-robined across every host, so slow servers dominated wall-clock (53 KB/s while DDMod hit 12 MB/s on the same list). Servers are now normalized, latency-probed, and the pool is capped at the top 4.
+- **Cover images for new releases** - Steam moved new apps to hashed asset paths, so the static header.jpg URLs 404'd. The backend now resolves canonical cover URLs in batches and the Store tab uses them for every card.
+- **Downgrade no longer restarts Steam** when the download finishes.
+- **Goldberg config crashes** - the frozen app leaked PYTHONHOME into the child process, breaking its embedded Python. Stripped before spawn now.
+
+## 6.6.7
+
+### Fixed
+
+- **Linux DDMod downloads** - fixed multi-minute hangs on a flaky CDN (manifest resolution and the CDN client are now skipped when manifests are already on disk), missing execute permissions on downloaded game files, and games stuck at 0B in Steam after a failed install.
+- **Linux Steam kill** - the download flow looked for `steam.exe` (Windows name) and never actually closed Steam, leaving config.vdf locked. Now uses the Linux helper and polls until Steam is gone.
+- **"Local file" source** - imported manifests without downloading the game; now falls through to the DDMod download as it did before v6.6.5.
+- **Proton-only games** - titles with no Linux depot (e.g. The Binding of Isaac) now download the Windows depots with the Windows file filter and launch through Proton, instead of installing only shared content.
+- **DRM badges** - a games.json refresh stripped the DRM data (upstream changed to a sparse format), making the badge show on nearly every game. Refreshes now field-merge and preserve the rich data.
+- **Downloads tab** - the row appears the moment a download starts; progress shows downloaded/total MB with speed and the depot name instead of freezing at 35%; the bar climbs steadily across all depots instead of snapping back between them; completed downloads leave the Active section; "Clear finished" clears the history.
+- **Lua app-id parsing** - games whose Lua lists depots before the base app (e.g. Katana ZERO) resolved to a depot ID, registering under the wrong appid and showing as "App ..." instead of the real name. The base game is now taken from the keyless `addappid` entry.
+- **DLC check lists** - newly shipped DLCs (e.g. Elden Ring Tarnished Pack) were missing because cached app info never refreshed; the parent app is now refetched before building the DLC list.
+- **Hubcap errors** - outages and connection problems were reported as "API key rejected"; the message now distinguishes a rejected key from a dead or unreachable server.
+- **Misc UI** - duplicate Lure Fix/Update toasts, duplicate tray quit entries, Remove Game dialog text overflow, provider status lines dimmed to secondary styling.
+- **Linux audit** - launch options/Online Fix edits were silently overwritten by Steam (process name check); cloud save detection scanned the CWD instead of XDG dirs.
+
+### Improved
+
+- Linux builds are ~104 MB smaller (Windows-only `rclone` and `gbe_fork_tools` no longer bundled).
+- Steam closes faster at the start of a download and stays closed when it finishes; use "Restart Steam" to bring it back with SLSsteam injected.
+- Release workflow no longer requires Google Drive credentials.
+
 ## 6.6.6
 
 ### New

@@ -206,6 +206,25 @@ a:hover { text-decoration: underline; }
     opacity: 0.85;
 }
 
+/* The global * { margin: 0 } reset leaves hints and checkbox rows flush
+   against their neighbours, so spacing lives here instead. The labels are
+   inline by default, which also made any inline margin-top a no-op. */
+.setting-hint {
+    margin: 14px 0;
+}
+
+.setting-hint:first-child {
+    margin-top: 0;
+}
+
+.setting-checkbox {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    cursor: pointer;
+}
+
 /* ── Action Cards ───────────────────────────────────── */
 
 .action-grid {
@@ -473,6 +492,15 @@ a:hover { text-decoration: underline; }
     background: var(--btn-hover);
 }
 
+.btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.btn:disabled:hover {
+    background: var(--btn-bg);
+}
+
 .btn-primary {
     background: var(--accent);
     color: #fff;
@@ -481,6 +509,10 @@ a:hover { text-decoration: underline; }
 
 .btn-primary:hover {
     opacity: 0.85;
+}
+
+.btn-primary:disabled:hover {
+    opacity: 0.5;
 }
 
 .btn-danger {
@@ -778,6 +810,18 @@ input:focus, select:focus {
 .download-option:hover {
     border-color: var(--accent);
     transform: translateX(4px);
+}
+
+.download-option:disabled,
+.download-option.is-disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.download-option:disabled:hover,
+.download-option.is-disabled:hover {
+    border-color: var(--border);
+    transform: none;
 }
 
 .dl-icon {

@@ -58,6 +58,38 @@ window.Components = (function() {
     // SVG placeholder for missing game images (image-off icon)
     var NO_IMAGE_SVG = '<svg viewBox="0 0 24 24"><line x1="1" y1="1" x2="23" y2="23"/><path d="M21 21H3a2 2 0 01-2-2V5a2 2 0 012-2h18a2 2 0 012 2v14c0 .553-.224 1.053-.586 1.414"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
 
+    // New Steam apps use hashed asset paths the static CDN templates can't
+    // reach, so every cover ultimately comes from the backend's batch
+    // resolver. One bridge call resolves all uncached appids currently on
+    // the page; results land in the localStorage cover cache.
+    var _pendingCoverResolve = {};
+    var _coverResolveTimer = null;
+    function _requestCoverResolve(appId, onResolved) {
+        var id = String(appId);
+        if (_pendingCoverResolve[id]) {
+            _pendingCoverResolve[id].push(onResolved);
+            return;
+        }
+        _pendingCoverResolve[id] = [onResolved];
+        if (_coverResolveTimer) return;
+        _coverResolveTimer = setTimeout(function() {
+            _coverResolveTimer = null;
+            var batch = _pendingCoverResolve;
+            _pendingCoverResolve = {};
+            var ids = Object.keys(batch);
+            if (!ids.length || !window.Bridge) return;
+            Bridge.callWithCallback('get_cover_urls', JSON.stringify(ids), function(json) {
+                var map = {};
+                try { map = JSON.parse(json || '{}'); } catch (e) {}
+                ids.forEach(function(bid) {
+                    var url = map[bid] || '';
+                    if (url) _saveCoverCache(bid, url);
+                    batch[bid].forEach(function(cb) { cb(url); });
+                });
+            });
+        }, 50);
+    }
+
     function getCoverUrls(appId, canonicalUrl) {
         var cached = _getCachedCoverUrl(appId);
         if (cached) return [cached];
@@ -70,6 +102,19 @@ window.Components = (function() {
 
     function getLibraryCoverUrl(appId) {
         return STEAM_CDN_LIBRARY.replace('{appid}', appId);
+    }
+
+    function _relativeTime(iso) {
+        var then = Date.parse(iso);
+        if (isNaN(then)) return null;
+        var secs = Math.floor((Date.now() - then) / 1000);
+        if (secs < 0) secs = 0;
+        var units = [[31536000, 'year'], [2592000, 'month'], [86400, 'day'], [3600, 'hour'], [60, 'minute']];
+        for (var i = 0; i < units.length; i++) {
+            var n = Math.floor(secs / units[i][0]);
+            if (n >= 1) return n + ' ' + units[i][1] + (n > 1 ? 's' : '') + ' ago';
+        }
+        return secs + ' second' + (secs !== 1 ? 's' : '') + ' ago';
     }
 
     // Create a game card element (grid view)
@@ -90,7 +135,12 @@ window.Components = (function() {
             badgesHtml += '<span class="badge badge-nsfw">NSFW</span>';
         }
 
-        var lastUpdated = game.last_updated ? '<div class="game-card-meta">Updated: ' + game.last_updated + '</div>' : '';
+        var lastUpdated = '';
+        if (game.last_updated) {
+            var rel = _relativeTime(game.last_updated) || game.last_updated;
+            lastUpdated = '<div class="game-card-meta" title="' + escapeHtml(game.last_updated) + '">Updated: ' + escapeHtml(rel) + '</div>';
+        }
+        if (options && options.showUpdated === false) lastUpdated = '';
         var drmBadge = game.drm ? '<span class="badge badge-drm">DRM</span>' : '';
 
         card.setAttribute('role', 'listitem');
@@ -127,13 +177,28 @@ window.Components = (function() {
                     img.onerror = tryNextCard;
                     img.src = urls[urlIdx];
                 } else {
+                    // Static chain exhausted; the batch resolver usually
+                    // already has (or is fetching) the real URL.
                     img.onerror = null;
-                    wrap.innerHTML = '<div class="game-card-img-placeholder">' + NO_IMAGE_SVG + '</div>';
+                    _requestCoverResolve(game.app_id, function(url) {
+                        if (!url) return;
+                        img.onload = function() { _saveCoverCache(game.app_id, url); };
+                        img.onerror = null;
+                        img.src = url;
+                    });
                 }
             }
             img.onload = function() { _saveCoverCache(game.app_id, img.src); };
             img.onerror = tryNextCard;
             img.src = urls[0];
+            // Kick off the batch resolve in parallel so hashed-CDN apps
+            // don't wait for five 404s before their image is requested.
+            _requestCoverResolve(game.app_id, function(url) {
+                if (!url || img.complete && img.naturalWidth > 0) return;
+                img.onload = function() { _saveCoverCache(game.app_id, url); };
+                img.onerror = null;
+                img.src = url;
+            });
             wrap.appendChild(img);
         }
 
@@ -193,43 +258,25 @@ window.Components = (function() {
                     img.src = urls[urlIdx];
                 } else {
                     img.onerror = null;
-                    wrap.innerHTML = '<div class="game-card-img-placeholder" style="height:45px;width:80px;opacity:0.2">' + NO_IMAGE_SVG + '</div>';
+                    _requestCoverResolve(game.app_id, function(url) {
+                        if (!url) return;
+                        img.onload = function() { _saveCoverCache(game.app_id, url); };
+                        img.onerror = null;
+                        img.src = url;
+                    });
                 }
             }
             img.onload = function() { _saveCoverCache(game.app_id, img.src); };
             img.onerror = tryNextList;
             img.src = urls[0];
+            _requestCoverResolve(game.app_id, function(url) {
+                if (!url || img.complete && img.naturalWidth > 0) return;
+                img.onload = function() { _saveCoverCache(game.app_id, url); };
+                img.onerror = null;
+                img.src = url;
+            });
             wrap.appendChild(img);
         }
-
-        return item;
-    }
-
-    // Create a download tracking item
-    function createDownloadItem(download) {
-        var item = document.createElement('div');
-        item.className = 'download-item';
-        item.dataset.id = download.id || '';
-
-        var progressHtml = '';
-        if (download.progress !== undefined && download.progress !== null) {
-            progressHtml =
-                '<div class="download-progress-bar">' +
-                    '<div class="download-progress-fill" style="width:' + download.progress + '%"></div>' +
-                '</div>';
-        }
-
-        var statusText = download.status || 'Pending';
-        if (download.progress !== undefined) {
-            statusText += ' — ' + Math.round(download.progress) + '%';
-        }
-
-        item.innerHTML =
-            '<div class="download-item-info">' +
-                '<div class="download-item-name">' + escapeHtml(download.name || 'Unknown') + '</div>' +
-                '<div class="download-item-status">' + escapeHtml(statusText) + '</div>' +
-                progressHtml +
-            '</div>';
 
         return item;
     }
@@ -294,13 +341,15 @@ window.Components = (function() {
         if (dlDdmodDest) dlDdmodDest.value = '';
 
         // Reset source to default, then pre-fetch Ryuu branches in background
-        var defaultSource = document.querySelector('input[name="dl-source"][value="oureveryday"]');
+        var defaultSource = document.querySelector('input[name="dl-source"][value="freelua"]');
         if (defaultSource) defaultSource.checked = true;
+        if (window._applySourceAutoPick) window._applySourceAutoPick('dl-source');
         if (window._updateDownloadSourceHint) window._updateDownloadSourceHint();
         var ryuuOpt = document.getElementById('ryuu-update-option');
         if (ryuuOpt) ryuuOpt.style.display = 'none';
         var localRow = document.getElementById('dl-local-row');
         if (localRow) localRow.style.display = 'none';
+        _populateDepotOsOptions('dl-target-os', appId);
         Bridge.callWithCallback('get_game_branches', appId, function(json) {
             _populateRyuuBranches(json);
         });
@@ -531,11 +580,85 @@ window.Components = (function() {
         this._ui.classList.remove('open');
     };
 
+    // Rebuild a Depot OS select with only the OSes Steam reports for the
+    // game. Unknown platforms keep every option so we never hide a real one.
+    function _populateDepotOsOptions(selectId, appId) {
+        var sel = document.getElementById(selectId);
+        if (!sel) return;
+        if (!sel._allOptions) {
+            sel._allOptions = Array.prototype.map.call(sel.options, function(o) {
+                return { v: o.value, t: o.textContent };
+            });
+        }
+        // A stale select value (the initial "Windows") must not override the
+        // default-to-running-OS pick; only a click in the dropdown counts.
+        if (!sel._pickHooked) {
+            sel._pickHooked = true;
+            sel._userChose = false;
+            sel.addEventListener('change', function(e) {
+                if (!e._programmatic) sel._userChose = true;
+            });
+        }
+        var allOs = sel._allOptions.map(function(o) { return o.v; })
+            .filter(function(v) { return v && v !== 'all'; });
+        Bridge.callWithCallback('get_game_platforms', appId || '', function(json) {
+            var plats;
+            try { plats = JSON.parse(json || '[]'); } catch (e) { plats = []; }
+            if (!plats.length) plats = allOs;
+            var wanted = {};
+            plats.forEach(function(p) { wanted[p] = true; });
+            var prev = sel._userChose ? sel.value : '';
+            sel.innerHTML = '';
+            if (plats.length === 1) {
+                // Single OS available — no point offering All depots
+                var only = sel._allOptions.filter(function(o) { return o.v === plats[0]; })[0];
+                var opt = document.createElement('option');
+                opt.value = only.v;
+                opt.textContent = only.t;
+                sel.appendChild(opt);
+            } else {
+                sel._allOptions.forEach(function(o) {
+                    if (o.v && o.v !== 'all' && !wanted[o.v]) return;
+                    var opt = document.createElement('option');
+                    opt.value = o.v;
+                    opt.textContent = o.t;
+                    sel.appendChild(opt);
+                });
+            }
+            var customIds = (window._depotCustomHook || function() { return null; })(selectId, appId);
+            if (customIds && customIds.length) {
+                var co = document.createElement('option');
+                co.value = 'custom';
+                co.textContent = 'Custom (' + customIds.length + ')';
+                sel.appendChild(co);
+            }
+            sel.value = prev;
+            if (!sel.value) {
+                // Default to the running OS when the game offers it
+                var cur = (window.App && App.getPlatform()) === 'linux' ? 'linux' : 'windows';
+                var hasCur = Array.prototype.some.call(sel.options, function(o) {
+                    return o.value === cur;
+                });
+                sel.value = hasCur ? cur : sel.options[0].value;
+            }
+            var ev = new Event('change', { bubbles: true });
+            ev._programmatic = true;
+            sel.dispatchEvent(ev);
+        });
+    }
+
+    function fmtBytes(b) {
+        if (b >= 1e12) return (b / 1e12).toFixed(1) + ' TB';
+        if (b >= 1e9) return (b / 1e9).toFixed(1) + ' GB';
+        if (b >= 1e6) return (b / 1e6).toFixed(1) + ' MB';
+        return (b / 1e3).toFixed(0) + ' KB';
+    }
+
     function setHideImages(val) {
         _hideImages = !!val;
     }
 
-    function showConfirm(title, message, onYes, onNo) {
+    function showConfirm(title, message, onYes, onNo, yesLabel, noLabel) {
         var modal = document.getElementById('confirm-dialog');
         var titleEl = document.getElementById('confirm-dialog-title');
         var msgEl = document.getElementById('confirm-dialog-message');
@@ -545,6 +668,8 @@ window.Components = (function() {
 
         if (titleEl) titleEl.textContent = title || 'Confirm';
         if (msgEl) msgEl.textContent = message || '';
+        if (yesBtn) yesBtn.textContent = yesLabel || 'Yes';
+        if (noBtn) noBtn.textContent = noLabel || 'No';
 
         var cleanup = function() {
             hideModal('confirm-dialog');
@@ -568,7 +693,6 @@ window.Components = (function() {
         getLibraryCoverUrl: getLibraryCoverUrl,
         createGameCard: createGameCard,
         createGameListItem: createGameListItem,
-        createDownloadItem: createDownloadItem,
         showToast: showToast,
         showModal: showModal,
         hideModal: hideModal,
@@ -576,8 +700,10 @@ window.Components = (function() {
         showLibraryModal: showLibraryModal,
         showConfirm: showConfirm,
         escapeHtml: escapeHtml,
+        fmtBytes: fmtBytes,
         initModals: initModals,
         CustomSelect: CustomSelect,
+        populateDepotOsOptions: _populateDepotOsOptions,
         setHideImages: setHideImages,
         _populateRyuuBranches: _populateRyuuBranches
     };

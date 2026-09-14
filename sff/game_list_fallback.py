@@ -32,6 +32,7 @@ Files are expected alongside all_games.txt in the internal data folder:
 """
 
 import json
+import re
 import logging
 import os
 import ssl
@@ -215,6 +216,35 @@ def _load_cached_games_json() -> bool:
     return False
 
 
+def _merge_preserving_rich(new: dict) -> dict:
+    """Overlay fetched entries on top of the richest previous data we have.
+
+    The upstream games.json format changed to a sparse 4-field list that
+    drops drm/tags/nsfw/dlc/header_image. Without this merge a refresh
+    silently strips those fields and the Store's DRM badges go blank.
+    """
+    def _overlay(target: dict, source: dict) -> None:
+        for appid, entry in source.items():
+            if not isinstance(entry, dict):
+                continue
+            base = target.get(appid)
+            target[appid] = {**base, **entry} if isinstance(base, dict) else entry
+
+    merged: dict = {}
+    for path in reversed(list(_iter_store_metadata_dirs())):
+        p = path / "games.json"
+        if not p.exists():
+            continue
+        try:
+            with p.open(encoding="utf-8") as f:
+                _overlay(merged, _normalize_games_data(json.load(f)))
+        except Exception:
+            continue
+    _overlay(merged, _games_cache or {})
+    _overlay(merged, new)
+    return merged
+
+
 def _load_games_json(force=False):
     global _games_cache, _games_cache_time, _loaded
     now = time.time()
@@ -234,9 +264,12 @@ def _load_games_json(force=False):
             request = _req.Request(_GAMES_JSON_URL, headers={"User-Agent": "SteaMidra/6.0.0"})
             with _req.urlopen(request, timeout=30, context=_get_ssl_ctx()) as resp:
                 data = json.load(resp)
-            _games_cache = _normalize_games_data(data)
-            if _games_cache:
-                _atomic_json_write(_get_cache_dir() / "games.json", data)
+            fetched = _normalize_games_data(data)
+            if fetched:
+                _games_cache = _merge_preserving_rich(fetched)
+                _atomic_json_write(_get_cache_dir() / "games.json", list(_games_cache.values()))
+            else:
+                _games_cache = fetched
             _games_cache_time = now
             _loaded = True
             logger.info("games.json fetched: %d entries", len(_games_cache))
@@ -431,7 +464,7 @@ def get_dlc_name(app_id: int | str) -> str:
 
 def get_game_drm(app_id: int) -> list:
     info = get_game_info(app_id)
-    return info.get("drm", [])
+    return info.get("drm", False)
 
 
 def get_game_tags(app_id: int) -> list:
@@ -521,7 +554,7 @@ def search_games_json(query: str, limit=500):
             results.append({
                 "app_id": int(appid_str) if appid_str.isdigit() else 0,
                 "name": name,
-                "drm": info.get("drm", []),
+                "drm": info.get("drm", False),
                 "tags": info.get("tags", []),
                 "nsfw": bool(info.get("nsfw", False)),
                 "header_image": info.get("header_image", ""),
@@ -542,7 +575,7 @@ def search_games_json(query: str, limit=500):
                 results.append({
                     "app_id": int(appid_str) if appid_str.isdigit() else 0,
                     "name": name,
-                    "drm": info.get("drm", []),
+                    "drm": info.get("drm", False),
                     "tags": info.get("tags", []),
                     "nsfw": bool(info.get("nsfw", False)),
                     "header_image": info.get("header_image", ""),
@@ -591,7 +624,7 @@ def search_games_by_tag(tag: str, offset=0, per_page=20):
                     "status": "",
                     "size": 0,
                     "image_url": info.get("header_image", ""),
-                    "drm": info.get("drm", []),
+                    "drm": info.get("drm", False),
                     "tags": info.get("tags", []),
                     "nsfw": bool(info.get("nsfw", False)),
                     "dlc": info.get("dlc", {}),
@@ -614,7 +647,7 @@ def search_games_by_tag(tag: str, offset=0, per_page=20):
                 "status": "",
                 "size": 0,
                 "image_url": info.get("header_image", ""),
-                "drm": info.get("drm", []),
+                "drm": info.get("drm", False),
                 "tags": info.get("tags", []),
                 "nsfw": bool(info.get("nsfw", False)),
                 "dlc": info.get("dlc", {}),
@@ -634,13 +667,61 @@ def enrich_game_dict(game: dict) -> dict:
     info = get_game_info(app_id)
     if not info:
         return game
-    game["drm"] = info.get("drm", [])
+    game["drm"] = info.get("drm", False)
     game["tags"] = info.get("tags", [])
     game["nsfw"] = bool(info.get("nsfw", False))
     game["image_url"] = game.get("image_url") or info.get("header_image", "")
     game["header_image"] = info.get("header_image", "") or game.get("image_url", "")
     game["dlc"] = info.get("dlc", {})
     return game
+
+
+def _popular_rank(force=False):
+    """Steam top-selling chart as a popularity rank: appid -> position.
+
+    Scraped from the charts HTML page (the JSON APIs need auth or only
+    carry 10 featured items). 24h TTL like the other metadata; a failed
+    refresh falls back to the last cached copy.
+    """
+    global _popular_ranks, _popular_rank_time
+    now = time.time()
+    if not force and _popular_ranks and (now - _popular_rank_time) < _CACHE_TTL:
+        return _popular_ranks
+
+    path = _get_cache_dir() / "topselling.json"
+    if not _popular_ranks and path.exists():
+        try:
+            with path.open(encoding="utf-8") as f:
+                _popular_ranks = {str(k): v for k, v in json.load(f).items()}
+            _popular_rank_time = path.stat().st_mtime
+        except Exception as exc:
+            logger.debug("Failed to load cached topselling.json: %s", exc)
+    if not force and _popular_ranks and (now - _popular_rank_time) < _CACHE_TTL:
+        return _popular_ranks
+
+    try:
+        request = _req.Request(
+            "https://store.steampowered.com/charts/topselling?l=english",
+            headers={"User-Agent": "SteaMidra/6.3.2"},
+        )
+        with _req.urlopen(request, timeout=20, context=_get_ssl_ctx()) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        ranks: dict[str, int] = {}
+        for appid in re.findall(r'/app/(\d+)/', html):
+            if appid not in ranks:
+                ranks[appid] = len(ranks)
+        if ranks:
+            _popular_ranks = ranks
+            _popular_rank_time = now
+            _atomic_json_write(path, ranks)
+            logger.debug("Popular sort: %d ranked apps from top-selling chart", len(ranks))
+    except Exception as exc:
+        logger.debug("Failed to refresh top-selling chart: %s", exc)
+    return _popular_ranks
+
+
+_popular_ranks = {}
+_popular_rank_time = 0.0
 
 
 def browse_games_json(offset=0, per_page=20, sort_by="updated", block_nsfw=False):
@@ -683,15 +764,40 @@ def browse_games_json(offset=0, per_page=20, sort_by="updated", block_nsfw=False
     def id_key(item):
         return item[0]
 
+    def _updated_ts(info):
+        # last_modified (epoch seconds, Steam's own change stamp) is the
+        # live signal. Upstream's updated_date column froze on 2026-06-10,
+        # so reading it first pinned every game that has one at "3 months
+        # ago" regardless of real updates. updated_date only as fallback.
+        try:
+            lm = float(info.get("last_modified") or 0)
+        except (TypeError, ValueError):
+            lm = 0.0
+        if lm:
+            return lm
+        ud = info.get("updated_date") or ""
+        if ud:
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(str(ud).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        return 0.0
+
     def updated_key(item):
-        info = item[2]
-        return (
-            str(info.get("updated_date") or info.get("release_date") or ""),
-            item[0],
-        )
+        return (_updated_ts(item[2]), item[0])
 
     items = eligible_items()
-    if sort_mode == "name_asc":
+    if sort_mode == "popular":
+        ranks = _popular_rank()
+        if ranks:
+            items = [i for i in items if i[0] and str(i[0]) in ranks]
+            selected = heapq.nsmallest(window, items, key=lambda it: (ranks[str(it[0])], it[0]))
+        else:
+            # No chart data (offline, first fetch failed): fall back to
+            # recently-updated so the default sort still shows a page.
+            selected = heapq.nlargest(window, items, key=updated_key)
+    elif sort_mode == "name_asc":
         selected = heapq.nsmallest(window, items, key=name_key)
     elif sort_mode == "name_desc":
         selected = heapq.nlargest(window, items, key=name_key)
@@ -703,16 +809,20 @@ def browse_games_json(offset=0, per_page=20, sort_by="updated", block_nsfw=False
         selected = heapq.nlargest(window, items, key=updated_key)
 
     page = selected[int(offset or 0):int(offset or 0) + int(per_page or 20)]
+    from datetime import datetime, timezone
     games = []
     for appid, name, info in page:
+        ts = _updated_ts(info)
         games.append({
             "app_id": appid,
             "name": name,
-            "last_updated": info.get("updated_date", ""),
+            "last_updated": (
+                datetime.fromtimestamp(ts, tz=timezone.utc).isoformat() if ts else ""
+            ),
             "status": "",
             "size": 0,
             "image_url": info.get("header_image", ""),
-            "drm": info.get("drm", []),
+            "drm": info.get("drm", False),
             "tags": info.get("tags", []),
             "nsfw": bool(info.get("nsfw", False)),
             "dlc": info.get("dlc", {}),

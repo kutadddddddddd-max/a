@@ -579,6 +579,8 @@ def _load_steam_applist():
                 _f.write("\n".join(_gs))
         except Exception:
             pass
+        for _a in _result:
+            _a["norm"] = _normalize_for_search(_a.get("name", ""))
         _STEAM_APPLIST_CACHE = _result
         _STEAM_APPLIST_CACHE_TIME = _now
         _result.sort(key=lambda x: x.get('appid', 0))
@@ -594,15 +596,41 @@ def _load_steam_applist():
 
 def _search_steam_catalog(query, offset, per_page, sort_by='updated'):
     """Fallback store search using full Steam public app list when Hubcap is unavailable."""
+    _t0 = _time.perf_counter()
     apps = _load_steam_applist()
     if not apps:
         return {"games": [], "total": 0, "fallback": True}
     if query:
         q_norm = _normalize_for_search(query)
         if q_norm:
+            # Scoring every name costs ~2.6s per query — the per-char
+            # normalization dominates and repeats on the same 200k names.
+            # "norm" is precomputed at list build; the substring prefilter
+            # on it is a superset of everything the scorer can accept
+            # (alias variants, word-start matches, appid-digit hits), so
+            # the full scorer only runs on the few hundred survivors.
+            compact = q_norm.replace(" ", "")
+            is_digit = compact.isdigit()
+            token_sets = [set(_store_words(q_norm))]
+            for alt in _alias_expanded_queries(q_norm):
+                alt_norm = _normalize_for_search(alt)
+                if alt_norm:
+                    token_sets.append(set(_store_words(alt_norm)))
+
+            def _prefilter_ok(a):
+                if is_digit:
+                    aid = str(a.get("appid") or "")
+                    if aid and aid.startswith(compact):
+                        return True
+                nn = a.get("norm")
+                if nn is None:
+                    nn = _normalize_for_search(a.get("name", ""))
+                return any(all(t in nn for t in ts) for ts in token_sets)
+
             apps = [
                 a for a in apps
-                if _store_search_score(q_norm, a.get("name", ""), a.get("appid"))[0] < 99
+                if _prefilter_ok(a)
+                and _store_search_score(q_norm, a.get("name", ""), a.get("appid"))[0] < 99
             ]
     sb = (sort_by or 'updated').lower()
     if sb == 'name_asc':
@@ -640,6 +668,10 @@ def _search_steam_catalog(query, offset, per_page, sort_by='updated'):
         }
         enrich_game_dict(row)
         games.append(row)
+    logger.debug(
+        "_search_steam_catalog %r: %d candidates -> %d games in %.0fms",
+        query, total, len(games), (_time.perf_counter() - _t0) * 1000,
+    )
     return {"games": games, "total": total, "fallback": True}
 
 
@@ -805,6 +837,129 @@ def _fetch_steam_platforms(app_ids):
                 _platform_cache_put(aid, cached)
                 out[aid] = cached
     return out
+
+
+_COVER_URL_CACHE: dict[str, str] = {}
+
+
+def _bridge_get_cover_urls(bridge, app_ids_json):
+    """Canonical header image URLs for a batch of appids: {appid: url}.
+
+    New Steam apps moved to hashed asset paths (header.jpg 404s), so the
+    frontend's static CDN templates can't cover them; this returns the
+    real hashed URLs from GetItems. Unknown apps map to "".
+    """
+    try:
+        raw = json.loads(app_ids_json or "[]")
+        ids = [int(x) for x in raw if str(x).strip().isdigit()]
+    except Exception:
+        return "{}"
+    out: dict[str, str] = {}
+    missing = []
+    for aid in ids:
+        key = str(aid)
+        if key in _COVER_URL_CACHE:
+            out[key] = _COVER_URL_CACHE[key]
+        else:
+            missing.append(aid)
+    if missing:
+        try:
+            urls, _, _ = _fetch_steam_image_urls(missing)
+        except Exception:
+            urls = {}
+        for aid in missing:
+            key = str(aid)
+            url = urls.get(aid) or ""
+            _COVER_URL_CACHE[key] = url
+            out[key] = url
+        logger.debug(
+            "cover resolve: %d ids, %d fresh lookups, %d resolved",
+            len(ids), len(missing), sum(1 for a in missing if urls.get(a)),
+        )
+    return json.dumps(out)
+
+
+def _bridge_get_game_platforms(bridge, app_id):
+    """JSON list of lowercase OS tags for one appid ("windows", "macos",
+    "linux"). Empty list when Steam has no platform data, so the UI keeps
+    every option instead of guessing."""
+    try:
+        aid = int(app_id)
+    except (TypeError, ValueError):
+        return "[]"
+    meta = _fetch_steam_platforms([aid]).get(aid) or {}
+    tags = meta.get("platforms") or set()
+    return json.dumps(sorted(t for t in tags if t != "_unknown"))
+
+
+def _bridge_get_app_depots(bridge, app_id):
+    """JSON {name, depots: [...]} for the Advanced depot picker.
+    HTTP mirror only — never touches the Steam CM, so a GUI-thread call
+    can't hang on a CM login. Sorted ACCELA-style: OS priority
+    (windows, linux, all, other, macos), then language, then depot id."""
+    empty = json.dumps({"name": "", "depots": []})
+    try:
+        aid = int(app_id)
+    except (TypeError, ValueError):
+        return empty
+    try:
+        from sff.network.steam_client import create_provider_for_current_thread
+        info = create_provider_for_current_thread().get_app_info_http_only([aid]).get(aid) or {}
+    except Exception:
+        info = {}
+    depots = info.get("depots", {}) if isinstance(info, dict) else {}
+    common = info.get("common", {}) if isinstance(info, dict) else {}
+    app_name = str(common.get("name", "") or "").strip() if isinstance(common, dict) else ""
+    out = []
+    for depot_id, meta in depots.items():
+        if not str(depot_id).isdigit() or not isinstance(meta, dict):
+            continue
+        config = meta.get("config", {})
+        if not isinstance(config, dict):
+            config = {}
+        size = 0
+        manifests = meta.get("manifests", {})
+        if isinstance(manifests, dict):
+            for m in manifests.values():
+                if isinstance(m, dict):
+                    try:
+                        size = max(size, int(m.get("size") or 0))
+                    except (TypeError, ValueError):
+                        pass
+        if str(meta.get("depotfromapp", "") or "") == "228980":
+            continue  # Steamworks redist, not game content
+        out.append({
+            "id": str(depot_id),
+            "name": str(meta.get("name", "") or "").strip(),
+            "oslist": str(config.get("oslist", "") or "").strip(),
+            "language": str(config.get("language", "") or "").strip(),
+            "size": size,
+        })
+
+    def _prio(d):
+        os_str = d["oslist"].lower()
+        if os_str == "windows":
+            os_p = 1
+        elif os_str == "linux":
+            os_p = 2
+        elif "all" in os_str:
+            os_p = 3
+        elif os_str in ("macosx", "macos"):
+            os_p = 5
+        else:
+            os_p = 4
+        desc = d["name"].lower()
+        lang = d["language"].lower()
+        if "english" in desc or not lang:
+            lang_p, lang_key = 1, lang or "english"
+        elif "japanese" in desc:
+            lang_p, lang_key = 2, "japanese"
+        else:
+            lang_p, lang_key = 3, lang
+        return (os_p, lang_p, lang_key, int(d["id"]))
+
+    out.sort(key=_prio)
+    return json.dumps({"name": app_name, "depots": out})
 
 
 def _fetch_steam_image_urls(app_ids):
@@ -1438,25 +1593,40 @@ def _bridge_search_games(bridge, query, offset, per_page, sort_by='updated', tag
 
 
 def _bridge_connect_store(bridge, api_key):
-    """Validates and stores Hubcap API key."""
+    """Validates and stores Hubcap API key. The validation is a live HTTPS
+    call to Hubcap, so it runs on a worker thread: on the GUI thread a slow
+    or unreachable Hubcap froze the whole window until the request timed
+    out."""
     if not api_key or not api_key.strip():
         bridge._emit_task_result("store_connect", False, "API key is empty")
         return
-    from sff.network.store_browser import StoreApiClient
-    if not StoreApiClient.validate_api_key(api_key):
-        bridge._emit_task_result("store_connect", False, "API key rejected by Hubcap. Check your key or try again.")
-        return
-    bridge._api_key = api_key
-    bridge._store_client = StoreApiClient(api_key)
-    bridge._hubcap_unavailable = False
-    from sff.core.storage.settings import set_setting, clear_setting
-    from sff.core.structs import Settings
-    set_setting(Settings.HUBCAP_KEY, api_key)
-    try:
-        clear_setting(Settings.HUBCAP_DISABLED)
-    except Exception:
-        pass
-    bridge.task_finished.emit(json.dumps({"task": "api_key_connected"}))
+
+    def _do():
+        from sff.network.store_browser import StoreApiClient
+        ok, reason = StoreApiClient.validate_api_key(api_key)
+        if not ok:
+            msg = {
+                "invalid": "API key rejected by Hubcap. Check your key or try again.",
+                "server": "Hubcap is having server trouble right now. Your key was not checked; try again in a few minutes.",
+                "network": "Cannot reach Hubcap. Check your internet connection and try again.",
+            }.get(reason, "API key validation failed.")
+            bridge._emit_task_result("store_connect", False, msg)
+            return
+        bridge._api_key = api_key
+        bridge._store_client = StoreApiClient(api_key)
+        bridge._hubcap_unavailable = False
+        from sff.core.storage.settings import set_setting, clear_setting
+        from sff.core.structs import Settings
+        set_setting(Settings.HUBCAP_KEY, api_key)
+        try:
+            clear_setting(Settings.HUBCAP_DISABLED)
+            clear_setting(Settings.HUBCAP_KEY_DEAD)
+        except Exception:
+            pass
+        bridge.task_finished.emit(json.dumps({"task": "api_key_connected"}))
+
+    bridge._run_async(_do, on_done=lambda r: None,
+                      on_error=lambda e: bridge._emit_task_result("store_connect", False, str(e)))
 
 
 def _bridge_store_disconnect(bridge):
@@ -1477,6 +1647,7 @@ def _bridge_update_store_lists(bridge):
     """Download all store data sources: all_games.txt + games.json + name cache.
     Emits task_finished('store_metadata_refresh')."""
     def _do():
+        global _STEAM_APPLIST_CACHE, _STEAM_APPLIST_CACHE_TIME
         from sff.game_list_fallback import ensure_loaded as _fallback_loaded
         from sff.core.utils import root_folder
         from sff.core.strings import STEAM_WEB_API_KEY as _DEFAULT_KEY
@@ -1486,7 +1657,29 @@ def _bridge_update_store_lists(bridge):
         ok_steam = False
         ok_json = False
         results = []
-        # 1) Download all_games.txt via IStoreService API
+        # 1) Force-refresh games.json + name cache (games_appid.json, software_appid.json)
+        try:
+            _fallback_loaded(force=True)
+            from sff.game_list_fallback import metadata_counts
+            counts = metadata_counts()
+            games_count = counts.get("games", 0)
+            names_count = counts.get("names", 0)
+            dlc_count = counts.get("dlc_names", 0)
+            ok_json = bool(games_count or names_count or dlc_count)
+            results.append(
+                f"games.json: {games_count} entries, app/software names: {names_count}, DLC names: {dlc_count}"
+            )
+            logger.debug(
+                "Store list update: JSON sources refreshed (%d games, %d names, %d DLC names)",
+                games_count, names_count, dlc_count,
+            )
+        except Exception as e:
+            logger.warning("Store list update: JSON sources failed: %s", e)
+            results.append(f"JSON sources failed: {e}")
+        # 2) Download all_games.txt via IStoreService API. Valve revokes the
+        #    bundled web key every few months; on 403 the GitHub mirrors
+        #    refreshed above carry the same list, so rebuild from those
+        #    instead of reporting a failure.
         try:
             all_games_file = root_folder(outside_internal=True) / "all_games.txt"
             api_key = get_setting(Settings.STEAM_WEB_API_KEY)
@@ -1524,28 +1717,20 @@ def _bridge_update_store_lists(bridge):
             logger.debug("Store list update: all_games.txt written (%d games)", len(games_str))
         except Exception as e:
             logger.warning("Store list update: all_games.txt failed: %s", e)
-            results.append(f"all_games.txt failed: {e}")
-        # 2) Force-refresh games.json + name cache (games_appid.json, software_appid.json)
-        try:
-            _fallback_loaded(force=True)
-            from sff.game_list_fallback import metadata_counts
-            counts = metadata_counts()
-            games_count = counts.get("games", 0)
-            names_count = counts.get("names", 0)
-            dlc_count = counts.get("dlc_names", 0)
-            ok_json = bool(games_count or names_count or dlc_count)
-            results.append(
-                f"games.json: {games_count} entries, app/software names: {names_count}, DLC names: {dlc_count}"
-            )
-            logger.debug(
-                "Store list update: JSON sources refreshed (%d games, %d names, %d DLC names)",
-                games_count, names_count, dlc_count,
-            )
-        except Exception as e:
-            logger.warning("Store list update: JSON sources failed: %s", e)
-            results.append(f"JSON sources failed: {e}")
-        # Also invalidate the Steam applist in-memory cache so next search re-reads
-        global _STEAM_APPLIST_CACHE, _STEAM_APPLIST_CACHE_TIME
+            try:
+                _STEAM_APPLIST_CACHE = None
+                _STEAM_APPLIST_CACHE_TIME = 0
+                apps = _load_steam_applist()
+            except Exception as _me:
+                apps = []
+                logger.debug("all_games.txt mirror rebuild failed: %s", _me)
+            if apps:
+                ok_steam = True
+                results.append(f"all_games.txt: {len(apps)} games (GitHub mirrors)")
+                logger.debug("Store list update: all_games.txt rebuilt from mirrors (%d apps)", len(apps))
+            else:
+                results.append(f"all_games.txt failed: {e}")
+        # Invalidate the Steam applist in-memory cache so next search re-reads
         _STEAM_APPLIST_CACHE = None
         _STEAM_APPLIST_CACHE_TIME = 0
         return (ok_steam or ok_json, "; ".join(results))

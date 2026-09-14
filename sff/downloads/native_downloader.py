@@ -39,11 +39,77 @@ import logging
 import os
 import re
 import struct
+import threading
 import time
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Callable
+
+
+class _SpeedThrottle:
+    """Shared leaky-bucket pacing over wire bytes across the worker pool.
+
+    rate is bytes/second; 0 disables it (acquire returns instantly). A chunk
+    is bought before its bytes are decrypted/written, so the cap tracks the
+    CDN rate rather than the inflated decompressed size.
+
+    ponytail: pacing is per-chunk (the whole chunk is bought at once), so a
+    burst can overshoot the cap by up to MAX_WORKERS chunk sizes before
+    settling. Chunks are ~1 MB, good enough for a politeness limiter.
+    Upgrade path: stream the GET and acquire incrementally.
+    """
+
+    def __init__(self, rate: int):
+        self.rate = max(0, int(rate))
+        self._tokens = float(self.rate)
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self, n: int, should_stop=None) -> bool:
+        if self.rate <= 0 or n <= 0:
+            return False
+        with self._lock:
+            now = time.monotonic()
+            self._tokens = min(float(self.rate), self._tokens + (now - self._last) * self.rate)
+            self._last = now
+            self._tokens -= n
+            wait = -self._tokens / self.rate if self._tokens < 0 else 0.0
+        # Sleep off-lock so the other workers advance the bucket in parallel
+        # and each pays only for its own slice of the debt.
+        end = time.monotonic() + wait
+        while wait > 0:
+            if should_stop is not None and should_stop():
+                return True
+            time.sleep(min(wait, 0.05))
+            wait = end - time.monotonic()
+        return False
+
+
+_throttle_lock = threading.Lock()
+_shared_throttle = [None, None]  # [rate, throttle]
+
+
+def _read_speed_limit() -> int:
+    try:
+        from sff.core.storage.settings import get_setting
+        from sff.core.structs import Settings
+        raw = get_setting(Settings.DOWNLOAD_SPEED_LIMIT_MB)
+        mb = float(raw) if raw not in (None, "") else 0.0
+    except Exception:
+        return 0
+    return int(mb * 1024 * 1024) if mb > 0 else 0
+
+
+def _get_throttle() -> _SpeedThrottle:
+    # One bucket for the process: parallel depot downloads share the cap,
+    # and a new setting value takes effect on the next download.
+    rate = _read_speed_limit()
+    with _throttle_lock:
+        if _shared_throttle[1] is None or _shared_throttle[0] != rate:
+            _shared_throttle[0] = rate
+            _shared_throttle[1] = _SpeedThrottle(rate)
+        return _shared_throttle[1]
 
 import httpx
 from Crypto.Cipher import AES
@@ -62,11 +128,6 @@ END_MAGIC = 0x32C415AB
 
 _CDN_TIMEOUT = 60.0
 _CHUNK_RETRIES = 3
-
-_REQUEST_CODE_FALLBACKS = (
-    ("https://manifest.steam.run/api/manifest/{}", "json", "content"),
-    ("http://gmrc.wudrm.com/manifest/{}", "text", None),
-)
 
 # ---------------------------------------------------------------------------
 # AES-256 symmetric decrypt (Valve depot encryption)
@@ -236,27 +297,6 @@ def _decompress_chunk(data: bytes) -> bytes:
 # CDN helpers
 # ---------------------------------------------------------------------------
 
-def _fetch_manifest_code_external(manifest_gid: int) -> int | None:
-    for tmpl, mode, field in _REQUEST_CODE_FALLBACKS:
-        url = tmpl.format(manifest_gid)
-        try:
-            resp = httpx.get(url, timeout=10, follow_redirects=True)
-            if resp.status_code != 200:
-                continue
-            body = resp.text.strip()
-            if mode == "json":
-                import json
-                data = json.loads(body)
-                val = str(data.get(field or "", "")).strip()
-                if val.isdigit():
-                    return int(val)
-            elif mode == "text" and body.isdigit():
-                return int(body)
-        except Exception:
-            continue
-    return None
-
-
 def _resolve_request_code(
     cdn_client,
     app_id: int, depot_id: int, manifest_id: int,
@@ -270,23 +310,89 @@ def _resolve_request_code(
             return code
     except Exception:
         pass
-    print_fn("[native] Steam refused request code, trying external providers...")
-    code = _fetch_manifest_code_external(manifest_id)
-    if code:
-        print_fn("[native] Got request code from external provider")
-        return code
+    # No external request-code mirrors anymore: they (steam.run / wudrm /
+    # opensteamtool) were retired. A manifest the Steam session can't code
+    # for arrives as raw bytes instead — Free Providers seeds depotcache
+    # from the GitHub manifest mirrors before native ever runs.
     raise RuntimeError(f"No manifest request code for depot {depot_id}")
 
 
 def _get_cdn_servers(cdn_client) -> list:
+    # cdn.servers is a deque of ContentServer objects (not a list of dicts),
+    # so the old isinstance(raw, list) check always failed and native fell
+    # back to one hardcoded host that 504s on most depots. Normalize to the
+    # dict shape the rest of this module reads.
     try:
-        raw = cdn_client.servers
-        if isinstance(raw, list):
-            return raw
+        raw = list(cdn_client.servers)
     except Exception:
-        pass
+        raw = []
+    out = []
+    for s in raw:
+        if isinstance(s, dict):
+            out.append(s)
+            continue
+        host = getattr(s, "host", None)
+        if not host:
+            continue
+        port = getattr(s, "port", 0) or 0
+        https = getattr(s, "https", False)
+        if not port:
+            port = 443 if https else 80
+        # fold non-standard ports into the host so every URL builder works
+        hp = f"{host}:{port}" if port not in (80, 443) else host
+        out.append({
+            "host": hp,
+            "probe_host": host,
+            "probe_port": port,
+            "https_support": "mandatory" if https else "optional",
+            "NumEntries": 1,
+        })
+    if out:
+        ranked = _probe_servers(out)
+        logger.debug(
+            "cdn: %d servers, best-first: %s",
+            len(ranked), ", ".join(s.get("host", "?") for s in ranked[:6]),
+        )
+        return ranked
     # Fallback: well-known Steam CDN host
+    logger.debug("cdn: empty server list from CM, falling back to steampipe")
     return [{"host": "steampipe.akamaized.net"}]
+
+
+def _probe_servers(servers: list) -> list:
+    # Steam's cell list is ordered by their load metrics, not by what is
+    # actually fast for this user; a stalled host at the front slows the
+    # manifest and every chunk mapped to it. Rank by TCP connect latency.
+    import socket
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _latency(s):
+        # TCP connect is not enough: hosts that accept then stall on reads
+        # (steampipe.akamaized.net) win a connect-only probe. Any HTTP
+        # response, even 404 for the fake chunk id, proves the host serves.
+        host = s.get("probe_host") or s.get("host", "").split(":")[0]
+        port = s.get("probe_port") or 80
+        scheme = "https" if s.get("https_support") == "mandatory" else "http"
+        url = f"{scheme}://{host}:{port}/depot/0/chunk/{'0' * 40}"
+        best = None
+        for _ in range(2):
+            t0 = time.monotonic()
+            try:
+                httpx.get(url, timeout=2.5, follow_redirects=True)
+                dt = time.monotonic() - t0
+                best = dt if best is None else min(best, dt)
+            except Exception:
+                continue
+        return best if best is not None else float("inf")
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            lat = list(ex.map(_latency, servers))
+    except Exception:
+        return servers
+    order = sorted(range(len(servers)), key=lambda i: lat[i])
+    return [servers[i] for i in order]
 
 
 def _download_file(url: str, timeout: float = _CDN_TIMEOUT) -> bytes | None:
@@ -328,6 +434,11 @@ def _normalize_manifest_path(filename: str) -> str | None:
     return "/".join(parts)
 
 
+def _path_selected(norm: str, include_dirs: list[str]) -> bool:
+    norm_l = norm.lower()
+    return any(norm_l == d or norm_l.startswith(d + "/") for d in include_dirs)
+
+
 def download_depot(
     app_id: int | str,
     depot_id: int | str,
@@ -340,6 +451,8 @@ def download_depot(
     steam_path: Path | str | None = None,
     manifest_bytes: bytes | None = None,
     manifest_path: Path | str | None = None,
+    cancel_app_id: int | str | None = None,
+    include_dirs: list[str] | None = None,
 ) -> tuple[bool, int]:
     """Download one Steam depot directly from CDN (no .NET).
 
@@ -347,8 +460,13 @@ def download_depot(
     used directly (no CDN manifest fetch), which is required when the
     Steam account does not own the game.  The manifest content is
     AES-256-CBC encrypted by Valve and will be decrypted in-process.
+
+    *app_id* is the depot's owning app (used for CDN auth + request
+    code); *cancel_app_id* is the app the download queue tracks, which
+    differs when a DLC lua pulls the base game's depots.
     """
     app_id = int(app_id)
+    _cancel_app_id = int(cancel_app_id) if cancel_app_id is not None else app_id
     depot_id = int(depot_id)
     manifest_gid = int(manifest_id)
     output_dir = Path(output_dir)
@@ -428,6 +546,21 @@ def download_depot(
         return False, 0
 
     mappings = manifest.get("mappings", [])
+    # Lowercase normalized include-paths for the selective-download filter.
+    # Empty list = everything selected; None = filter not active.
+    _inc_dirs = None
+    if include_dirs is not None:
+        _inc_dirs = [_normalize_manifest_path(p) for p in include_dirs]
+        _inc_dirs = [p.lower() for p in _inc_dirs if p]
+        kept = [m for m in mappings
+                if _normalize_manifest_path(m.get("filename", ""))
+                and _path_selected(_normalize_manifest_path(m["filename"]), _inc_dirs)]
+        if not kept:
+            client.disconnect()
+            print_fn("[native] File selection matched no files in this depot - nothing to download")
+            return False, 0
+        mappings = kept
+        print_fn(f"[native] Selective download: {len(mappings)} of the depot's files selected")
     total_chunks = sum(len(m.get("chunks", [])) for m in mappings)
     total_size = sum(m.get("size", 0) for m in mappings)
     print_fn(f"[native] {len(mappings)} files, {total_chunks} chunks, {total_size:,} bytes")
@@ -474,7 +607,13 @@ def download_depot(
 
     # ── Pre-verify: SHA1-check existing chunks ───────────
     verified_sha: set[str] = set()
-    for sha, offset, cb_original, fpath in all_flat:
+    _verify_total = len(all_flat)
+    _last_verify_print = time.monotonic()
+    for i, (sha, offset, cb_original, fpath) in enumerate(all_flat):
+        now = time.monotonic()
+        if now - _last_verify_print >= 1.0:
+            print_fn(f"[native] Verifying {i}/{_verify_total} chunks")
+            _last_verify_print = now
         try:
             if not fpath.exists():
                 continue
@@ -491,6 +630,7 @@ def download_depot(
 
     pending = [(s, o, c, p) for s, o, c, p in all_flat if s not in verified_sha]
     skipped = len(verified_sha)
+    pending_bytes = sum(c for _, _, c, _ in pending)
     if skipped:
         print_fn(f"[native] {skipped}/{total_chunks} chunks already on disk (skipping)")
 
@@ -500,6 +640,12 @@ def download_depot(
         return True, total_size
 
     # ── Server pool (sorted by load preference) ───────────
+    # _probe_servers already ranked these best-first. Round-robin below
+    # spreads chunks evenly across the pool, so including every server
+    # means ~1/N of chunks land on a slow host and dominate wall-clock
+    # (a 54 GB depot crawled at 53 KB/s while DDMod hit 12 MB/s on the
+    # same list). Keep only the top few; the retry loop still rotates to
+    # the rest if a top host fails.
     server_hosts: list[str] = []
     for s in servers:
         host = s.get("host", "") if isinstance(s, dict) else str(s)
@@ -510,6 +656,12 @@ def download_depot(
             server_hosts.append(host)
     if not server_hosts:
         server_hosts = ["steampipe.akamaized.net"]
+    _all_hosts = server_hosts
+    server_hosts = server_hosts[:4]
+    logger.debug(
+        "cdn pool: %d hosts available, using top %d: %s",
+        len(_all_hosts), len(server_hosts), ", ".join(server_hosts),
+    )
 
     host_for_chunk: dict[str, str] = {}
     host_idx = 0
@@ -522,7 +674,9 @@ def download_depot(
     import threading
 
     http_client = httpx.Client(
-        timeout=httpx.Timeout(connect=30.0, read=60.0, write=30.0, pool=30.0),
+        # read=15s: a stalled CDN connection must fail over to the next
+        # server quickly, or all 32 workers hang and the UI freezes.
+        timeout=httpx.Timeout(connect=15.0, read=15.0, write=15.0, pool=15.0),
         limits=httpx.Limits(max_keepalive_connections=64, max_connections=128),
         follow_redirects=True,
     )
@@ -530,12 +684,64 @@ def download_depot(
     done_lock = threading.Lock()
     total_done = [0]
     total_bytes = [0]
+    # Compressed bytes actually pulled from the CDN. total_bytes counts
+    # decompressed writes (correct for progress vs manifest size) but is
+    # ~2-4x the wire rate on zstd chunks, so speed must use this instead.
+    wire_bytes = [0]
     fatal_error = [None]
+    _stop = threading.Event()
+    throttle = _get_throttle()
+    if throttle.rate:
+        print_fn(f"[native] Speed limit: {throttle.rate / (1024 * 1024):.1f} MB/s")
+    else:
+        logger.debug("native download: no speed limit configured")
+
+    def _abort():
+        # Unblock every worker fast: the flag breaks the retry loop and the
+        # interruptible sleeps, and closing the client raises in any thread
+        # blocked on a read. Without this, the executor's implicit
+        # shutdown(wait=True) hangs on stalled CDN connections and DDMod
+        # never takes over.
+        _stop.set()
+        try:
+            http_client.close()
+        except Exception:
+            pass
+
+    def _cancelled():
+        if _stop.is_set():
+            return True
+        try:
+            from sff.game import download_queue as _dq
+            return _dq.is_cancelled(_cancel_app_id)
+        except Exception:
+            return False
+
+    # Park between chunks while paused so resume is instant (no re-verify).
+    try:
+        from sff.game import download_queue as _dq
+        _pause_gate = _dq.register_pause_gate(_cancel_app_id)
+    except Exception:
+        _pause_gate = None
+
+    def _wait_pause():
+        """True if the worker should abort (cancel arrived while parked)."""
+        if _pause_gate is None:
+            return _cancelled()
+        try:
+            from sff.game import download_queue as _dq
+            if _dq.wait_while_paused(_cancel_app_id):
+                return True
+        except Exception:
+            pass
+        return _cancelled()
 
     def _download_one_chunk(sha: str, offset: int, cb_original: int, fpath: Path) -> int:
         """Downloads one chunk. Returns bytes written or -1 on failure."""
         if fatal_error[0] is not None:
             return -1
+        if _wait_pause():
+            return -2
 
         host = host_for_chunk.get(sha, server_hosts[0])
         use_https = any(
@@ -546,9 +752,11 @@ def download_depot(
 
         chunk_data = None
         for retry in range(_CHUNK_RETRIES):
+            if _stop.is_set():
+                return -2
             cur_host = server_hosts[(server_hosts.index(host) + retry) % len(server_hosts)]
-            if retry > 0:
-                time.sleep(min(0.25 * (2 ** retry), 15.0))
+            if retry > 0 and _stop.wait(min(0.25 * (2 ** retry), 15.0)):
+                return -2
             url = f"{scheme}://{cur_host}/depot/{depot_id}/chunk/{sha}{auth_token}"
             try:
                 resp = http_client.get(url)
@@ -560,6 +768,9 @@ def download_depot(
 
         if chunk_data is None:
             return -1
+
+        if throttle.acquire(len(chunk_data), _cancelled):
+            return -2
 
         try:
             dec = _aes_symmetric_decrypt(chunk_data, key_bytes)
@@ -581,6 +792,7 @@ def download_depot(
         with done_lock:
             total_bytes[0] += n
             total_done[0] += 1
+            wire_bytes[0] += len(chunk_data)
         return n
 
     # ── Concurrent chunk download ─────────────────────────
@@ -600,32 +812,94 @@ def download_depot(
             futures[fut] = sha
 
         total = len(pending)
-        for fut in concurrent.futures.as_completed(futures):
-            sha = futures[fut]
+        _last_prog_t = [0.0]
+        _ema_speed = [0.0]
+        _prog_start = [0.0]
+
+        def _emit_prog(force=False):
+            # Heartbeat-driven, NOT chunk-gated: when all workers stall on
+            # slow CDN connections no chunk completes, and a chunk-gated
+            # line freezes the UI for minutes. Speed is an EMA of the
+            # last-second rate so it reflects what's happening now, not
+            # the average since start (a cached-chunk burst once showed
+            # 129 MB/s on a 6 MB/s line).
+            _now = time.monotonic()
+            if not force and _now - _last_prog_t[0] < 1.0:
+                return
+            dt = _now - _last_prog_t[0] if _last_prog_t[0] else 0
+            if not _prog_start[0]:
+                _prog_start[0] = _now
+            with done_lock:
+                b = total_bytes[0]
+                w = wire_bytes[0]
+                d = total_done[0]
+            if _last_prog_t[0] and dt > 0:
+                inst = max(w - _last_prog_w[0], 0) / dt
+                _ema_speed[0] = _ema_speed[0] * 0.6 + inst * 0.4 if _ema_speed[0] else inst
+            _last_prog_w[0] = w
+            _last_prog_t[0] = _now
+            # First 10s: 32 connections all filling their TCP windows at once
+            # makes the instantaneous rate read ~3x the real line speed (the
+            # burst lasts ~200 MB). Report the honest average until it drains.
+            speed = _ema_speed[0]
+            if _now - _prog_start[0] < 10.0 and _now > _prog_start[0]:
+                speed = w / (_now - _prog_start[0])
+            # Byte-based, not chunk-count: chunks vary in size, so a
+            # chunk-count percent drifted from the "X / Y bytes" shown next
+            # to it (17% of chunks while 9.9% of bytes).
+            pct = (b / pending_bytes) * 100 if pending_bytes else 100.0
+            print_fn(
+                f"[PROG] {pct:.1f}% | {b}/{pending_bytes} bytes | {speed:.0f} B/s"
+            )
+
+        _last_prog_w = [0]
+        _hb_stop = threading.Event()
+
+        def _heartbeat():
+            while not _hb_stop.wait(1.0):
+                _emit_prog()
+
+        _hb_t = threading.Thread(target=_heartbeat, daemon=True)
+        _hb_t.start()
+        try:
+            for fut in concurrent.futures.as_completed(futures):
+                if _cancelled():
+                    return False, total_bytes[0]
+                sha = futures[fut]
+                try:
+                    result = fut.result()
+                except Exception:
+                    result = -1
+
+                if result == -2:
+                    continue
+                if result < 0:
+                    # Retry once on a different server
+                    sha2, off2, cb2, fp2 = next(
+                        (s, o, c, p) for s, o, c, p in pending if s == sha
+                    )
+                    result = _download_one_chunk(sha2, off2, cb2, fp2)
+
+                if _cancelled():
+                    return False, total_bytes[0]
+                if result < 0:
+                    print_fn(f"[native] Failed chunk {sha[:16]}... ({total_done[0]}/{total} done)")
+                    return False, total_bytes[0]
+
+                if total_done[0] == total:
+                    _emit_prog(force=True)
+        finally:
+            _hb_stop.set()
+            # Unblock stalled workers so the executor's implicit
+            # shutdown(wait=True) returns and DDMod can take over now,
+            # not after every worker exhausts its retries.
+            _abort()
+            client.disconnect()
             try:
-                result = fut.result()
+                from sff.game import download_queue as _dq
+                _dq.unregister_pause_gate(_cancel_app_id)
             except Exception:
-                result = -1
-
-            if result < 0:
-                # Retry once on a different server
-                sha2, off2, cb2, fp2 = next(
-                    (s, o, c, p) for s, o, c, p in pending if s == sha
-                )
-                result = _download_one_chunk(sha2, off2, cb2, fp2)
-
-            if result < 0:
-                http_client.close()
-                client.disconnect()
-                print_fn(f"[native] Failed chunk {sha[:16]}... ({total_done[0]}/{total} done)")
-                return False, total_bytes[0]
-
-            if total_done[0] % 100 == 0 or total_done[0] == total:
-                pct = (total_done[0] / total) * 100
-                print_fn(f"\r[native] {total_done[0]}/{total} chunks ({pct:.0f}%) | {skipped} cached | {total_bytes[0]:,} B")
-
-    http_client.close()
-    client.disconnect()
+                pass
 
     print_fn(f"[native] Depot {depot_id} done: {total_bytes[0]:,} bytes ({skipped} cached, {total} downloaded)")
     return True, total_bytes[0]

@@ -160,9 +160,9 @@ _LC_RESET_FILES = (
     ("bin", "lcoverlay.dll"),
 )
 
-_PATTERN_REPO_RAW = "https://raw.githubusercontent.com/KoriaPolis/Steam-Auto-PT/pattern"
-_PATTERN_REPO_CDN = "https://cdn.jsdelivr.net/gh/KoriaPolis/Steam-Auto-PT@pattern"
-_PATTERN_REPO_GITFLIC = "https://gitflic.ru/api/project/midrags/steam-auto-pt/blob"
+_PATTERN_REPO_RAW = "https://raw.githubusercontent.com/michelegoku3/MigoReleases/pattern"
+# _PATTERN_REPO_CDN = "https://cdn.jsdelivr.net/gh/KoriaPolis/Steam-Auto-PT@pattern"
+# _PATTERN_REPO_GITFLIC = "https://gitflic.ru/api/project/midrags/steam-auto-pt/blob"
 
 
 def _progress(msg: str, callback: Optional[Callable[[str], None]]) -> None:
@@ -295,44 +295,22 @@ def _looks_like_pattern_toml(body: str, subdir: str) -> bool:
     return "rva" in body and "sig" in body
 
 
-def _download_pattern_body(subdir: str, sha: str) -> Optional[str]:
-    rel = f"{subdir}/{sha}.toml" if subdir else f"{sha}.toml"
-    urls = (
-        f"{_PATTERN_REPO_RAW}/{rel}",
-        f"{_PATTERN_REPO_CDN}/{rel}",
-    )
-    primary_not_found = False
+def _download_pattern_body(subdir: str, sha: str, remote_dir: str) -> Optional[str]:
+    # MigoReleases' pattern branch keeps every module in its own folder;
+    # a flat pattern/<sha>.toml is always a 404 now.
+    if not remote_dir:
+        return None
+    url = f"{_PATTERN_REPO_RAW}/{remote_dir}/{sha}.toml"
     headers = {"Cache-Control": "no-cache", "Accept": "text/plain,*/*"}
-    for url in urls:
-        if primary_not_found:
-            break
-        try:
-            resp = httpx.get(url, headers=headers, timeout=10, follow_redirects=True)
-            if resp.status_code == 200 and _looks_like_pattern_toml(resp.text, subdir):
-                return resp.text
-            if resp.status_code == 404:
-                primary_not_found = True
-        except httpx.HTTPError:
-            continue
-
-    if primary_not_found:
-        return None
-
     try:
-        resp = httpx.get(
-            _PATTERN_REPO_GITFLIC,
-            params={"branch": "pattern", "file": rel},
-            headers={"Accept": "application/json"},
-            timeout=10,
-            follow_redirects=True,
-        )
-        if resp.status_code == 200:
-            body = _stitch_gitflic_body(resp)
-            if _looks_like_pattern_toml(body, subdir):
-                return body
+        resp = httpx.get(url, headers=headers, timeout=10, follow_redirects=True)
+        if resp.status_code == 200 and _looks_like_pattern_toml(resp.text, subdir):
+            return resp.text
     except httpx.HTTPError:
-        return None
+        pass
     return None
+    # Old mirrors (jsdelivr CDN + gitflic fallback) retired in favour of the
+    # single MigoReleases pattern branch; see _PATTERN_REPO_* above.
 
 
 def _write_pattern_cache(target: Path, body: str) -> None:
@@ -347,20 +325,26 @@ def _prewarm_lumacore_patterns(
     callback: Optional[Callable[[str], None]],
 ) -> None:
     """Best-effort cache fill for offline Steam launches after install."""
+    # (label, binary, local subdir, remote folder). LumaCore caches steamclient
+    # and steamui flat in pattern/ but the pattern branch stores them per-module.
     jobs = (
-        ("steamclient", steam_path / "steamclient64.dll", ""),
-        ("steamui", steam_path / "steamui.dll", ""),
-        ("steamclient IPC", steam_path / "steamclient64.dll", "steamclientipc"),
+        ("steamclient", steam_path / "steamclient64.dll", "", "steamclient"),
+        ("steamui", steam_path / "steamui.dll", "", "steamui"),
+        ("steamclient IPC", steam_path / "steamclient64.dll", "steamclientipc", "steamclientipc"),
     )
     cache_root = steam_path / "lumacore" / "pattern"
-    for label, binary_path, subdir in jobs:
+    all_ready = True
+    wrote = 0
+    for label, binary_path, subdir, remote_dir in jobs:
         if not binary_path.is_file():
             _progress(f"Pattern cache skipped for {label}: Steam DLL not found.", callback)
+            all_ready = False
             continue
         try:
             sha = _sha256_file(binary_path)
         except OSError as exc:
             _progress(f"Pattern cache skipped for {label}: {exc}", callback)
+            all_ready = False
             continue
 
         target_dir = cache_root / subdir if subdir else cache_root
@@ -369,28 +353,34 @@ def _prewarm_lumacore_patterns(
             _progress(f"Pattern cache ready for {label}.", callback)
             continue
 
-        body = _download_pattern_body(subdir, sha)
+        body = _download_pattern_body(subdir, sha, remote_dir)
         if body is None:
             _progress(f"Pattern cache prewarm missed for {label}.", callback)
+            all_ready = False
             continue
         try:
             _write_pattern_cache(target, body)
+            wrote += 1
             _progress(f"Pattern cache prewarmed for {label}.", callback)
         except OSError as exc:
             _progress(f"Pattern cache write failed for {label}: {exc}", callback)
+            all_ready = False
+    return all_ready, wrote
 
 
-def prewarm_pattern_cache_if_missing(steam_path) -> None:
+def prewarm_pattern_cache_if_missing(steam_path) -> tuple[bool, int]:
     """Run at app startup — fill missing LumaCore pattern TOMLs for the current
-    Steam client build if LumaCore is installed. No-op otherwise."""
+    Steam client build if LumaCore is installed. No-op otherwise. Returns
+    (all_current_patterns_present, new_pattern_files_written)."""
     try:
         if not steam_path:
-            return
+            return True, 0
         if not (steam_path / "LumaCore.dll").is_file() and not (steam_path / "dwmapi.dll").is_file():
-            return
-        _prewarm_lumacore_patterns(steam_path, None)
+            return True, 0
+        return _prewarm_lumacore_patterns(steam_path, None)
     except Exception as exc:
         logger.debug("Startup LumaCore pattern prewarm skipped: %s", exc)
+        return False, 0
 
 
 def _fetch_release_asset(variant: str = "release") -> Optional[tuple[str, str]]:
